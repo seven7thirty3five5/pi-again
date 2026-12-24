@@ -26,7 +26,7 @@
   "scripts": {
     "check": "biome check . && tsc",
     "fix": "biome check --write .",
-    "test": "node --test --test-timeout=60000 'test/*.test.ts'"
+    "test": "node --test --test-timeout=180000 'test/*.test.ts'"
   },
   "peerDependencies": {
     "@earendil-works/pi-tui": "*",

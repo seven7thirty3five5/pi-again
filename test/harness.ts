@@ -47,6 +47,7 @@ export class Pi {
   #server?: Server;
   #child?: ChildProcess;
   #pending = new Map<string, (event: Record<string, unknown>) => void>();
+  #path = process.env.PATH;
   #next = 0;
 
   constructor() {
@@ -68,6 +69,15 @@ export class Pi {
   read(path: string): string | undefined {
     const full = join(this.cwd, path);
     return existsSync(full) ? readFileSync(full, "utf8").trim() : undefined;
+  }
+
+  /** Runs some lines of shell script before every Git command that Pi runs from now on. */
+  beforeGit(script: string) {
+    const bin = join(this.root, "bin");
+    mkdirSync(bin);
+    const git = `#!/bin/sh\n${script}\nPATH="\${PATH#*:}"\nexec git "$@"\n`;
+    writeFileSync(join(bin, "git"), git, { mode: 0o755 });
+    this.#path = `${bin}:${process.env.PATH}`;
   }
 
   async start(...args: string[]) {
@@ -97,6 +107,7 @@ export class Pi {
     const flags = ["--offline", "--provider", "fake", "--model", "one"];
     const env = {
       ...process.env,
+      PATH: this.#path,
       PI_CODING_AGENT_DIR: this.agentDir,
       NO_PROXY: "127.0.0.1",
       no_proxy: "127.0.0.1",
@@ -137,13 +148,16 @@ export class Pi {
     await this.idle();
   }
 
+  /** Waits for the extensions too, which can still be at work when Pi has stopped streaming. */
   async idle() {
     let quiet = 0;
     for (let i = 0; quiet < 4; i++) {
       if (i > 600) throw new Error("Pi is still busy");
       await new Promise((done) => setTimeout(done, 50));
       const { isStreaming } = await this.send("get_state");
-      quiet = isStreaming ? 0 : quiet + 1;
+      const hasSettled =
+        this.events.lastIndexOf("agent_settled") >= this.events.lastIndexOf("agent_start");
+      quiet = isStreaming || !hasSettled ? 0 : quiet + 1;
     }
   }
 

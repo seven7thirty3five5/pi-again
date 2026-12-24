@@ -21,6 +21,9 @@ export interface Turn {
   content: UserMessage["content"];
   /** Undefined for a turn that ran without this extension. */
   marker?: Marker;
+  /** When it began and ended, in milliseconds. It has no end if Pi was killed. */
+  started: number;
+  ended?: number;
 }
 
 export const messageText = (content: string | { type: string; text?: string }[]) =>
@@ -36,16 +39,21 @@ export function listTurns(branch: SessionEntry[]): Turn[] {
   const turns: Turn[] = [];
   let marker: Marker | undefined;
   let running = false;
+  let started = 0;
   for (const entry of branch) {
     if (entry.type === "custom" && entry.customType === TURN) {
       marker = entry.data as Marker;
+      started = Date.parse(entry.timestamp);
     } else if (entry.type === "custom" && entry.customType === END) {
+      const last = turns.at(-1);
+      if (last && running) last.ended = Date.parse(entry.timestamp);
       running = false;
     } else if (entry.type === "custom_message" && entry.customType === REVIEW) {
       running = true;
     } else if (entry.type === "message" && entry.message.role === "user") {
       if (running && !marker) continue;
-      turns.push({ entryId: entry.id, content: entry.message.content, marker });
+      if (!marker) started = Date.parse(entry.timestamp);
+      turns.push({ entryId: entry.id, content: entry.message.content, marker, started });
       running = marker !== undefined;
       marker = undefined;
     }

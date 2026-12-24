@@ -549,6 +549,15 @@ export default function (pi: ExtensionAPI) {
         indexTouched ||= after.git?.staged !== later.git?.staged;
         gitTouched ||= historyKey(after.git) !== historyKey(later.git);
       }
+      // The snapshot after a turn takes a moment, and the user can already edit files then.
+      for (const { path } of await compare(store, before, now)) {
+        const changed = (await lstat(join(store.top, path)).catch(() => undefined))?.mtimeMs ?? 0;
+        const isLate = turns.some(
+          ({ ended = Infinity }, i) =>
+            changed > ended && changed < (turns[i + 1]?.started ?? Infinity),
+        );
+        if (isLate) others.add(path);
+      }
       return { store, before, now, others, indexTouched, gitTouched };
     } catch (error) {
       noSnapshot = `comparing them with the snapshot failed: ${errorText(error)}`;

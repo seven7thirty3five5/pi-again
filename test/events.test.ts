@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import type { Request } from "./harness.ts";
 import { bash, isRetry, isReview, NOTE, reported, setUp, steps } from "./scripts.ts";
@@ -53,6 +53,35 @@ describe("in Pi", { concurrency: 3 }, () => {
     assert.equal(pi.requests.at(-1)?.last, "user: second");
     assert.deepEqual(pi.dialogs, []);
     assert.deepEqual(pi.errors, []);
+  });
+
+  test("an edit right after the turn is the user's, even before the snapshot is taken", async (t) => {
+    const pi = await setUp(t);
+    pi.beforeGit("sleep 0.05");
+    const user = join(pi.root, "user.ts");
+    writeFileSync(
+      user,
+      `import { readFileSync, writeFileSync } from "node:fs";
+      export default (pi) => pi.on("agent_settled", () => {
+        if (readFileSync("app.txt", "utf8") !== "agent\\n") return;
+        globalThis.isDone ??= setTimeout(() => writeFileSync("app.txt", "user"), 50);
+      });`,
+    );
+    pi.script = (r) =>
+      r.last.includes("The user ran /")
+        ? NOTE
+        : isRetry(r) || r.last.startsWith("tool")
+          ? "done"
+          : bash("echo agent > app.txt; echo agent > other.txt");
+    // Its handler has to run before the one that takes the snapshot.
+    await pi.start();
+    await pi.stop();
+    await pi.startWithout("-e", user, "-e", resolve("src/index.ts"));
+    await pi.prompt("go");
+    await pi.prompt("/redo");
+    assert.match(pi.dialogs[0]?.title ?? "", /app\.txt\n\n/);
+    assert.equal(pi.read("app.txt"), "user");
+    assert.equal(pi.read("other.txt"), undefined);
   });
 
   test("a run started by another extension doesn't hide the user's edits", async (t) => {

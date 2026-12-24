@@ -1,6 +1,6 @@
 /** End-to-end tests of what happens to Git, on the remote and in other worktrees too. */
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import type { Pi } from "./harness.ts";
@@ -226,27 +226,13 @@ describe("the user is quicker", () => {
 
   test("while files are being put back", async (t) => {
     const pi = await setUp(t);
-    const bin = join(pi.root, "bin");
     const done = join(pi.root, "done");
-    mkdirSync(bin);
-    const real = pi.sh("command -v git");
     // Does what the user would, right when the first file is written.
-    writeFileSync(
-      join(bin, "git"),
-      `#!/bin/sh
-case "$*" in *checkout-index*) if [ ! -e ${done} ]; then
+    pi.beforeGit(`case "$*" in *checkout-index*) if [ ! -e ${done} ]; then
   touch ${done}
-  (unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; PATH="${process.env.PATH}"; cd ${pi.cwd}; echo u > .gitignore; ${USER}) < /dev/null > /dev/null 2>&1
-fi;; esac
-exec ${real} "$@"
-`,
-    );
-    chmodSync(join(bin, "git"), 0o755);
-    const path = process.env.PATH;
-    process.env.PATH = `${bin}:${path}`;
-    await pi.start().finally(() => {
-      process.env.PATH = path;
-    });
+  (unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; PATH="\${PATH#*:}"; cd ${pi.cwd}; echo u > .gitignore; ${USER}) < /dev/null > /dev/null 2>&1
+fi;; esac`);
+    await pi.start();
     await redo(pi, BAD);
     check(pi);
     assert.ok(!pi.requests.some(isRetry));
