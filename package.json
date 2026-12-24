@@ -4,16 +4,20 @@
   "description": "/redo and /restart for Pi: work out what went wrong, undo it, and try again in a fork that knows what to avoid.",
   "license": "MIT",
   "type": "module",
-  "private": true,
   "repository": {
     "type": "git",
     "url": "git+https://github.com/seven7thirty3five5/pi-again.git"
   },
   "keywords": [
-    "pi-package"
+    "pi-package",
+    "pi",
+    "undo",
+    "redo",
+    "retry"
   ],
   "files": [
-    "src"
+    "src",
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=22.19"
