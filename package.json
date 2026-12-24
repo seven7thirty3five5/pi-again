@@ -1,0 +1,42 @@
+{
+  "name": "pi-again",
+  "version": "0.1.0",
+  "description": "/redo and /restart for Pi: work out what went wrong, undo it, and try again in a fork that knows what to avoid.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/seven7thirty3five5/pi-again.git"
+  },
+  "keywords": [
+    "pi-package"
+  ],
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "check": "biome check . && tsc",
+    "fix": "biome check --write .",
+    "test": "node --test --test-timeout=60000 'test/*.test.ts'"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-tui": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-tui": "^1.11.0",
+    "@biomejs/biome": "^2.0.0",
+    "@earendil-works/pi-coding-agent": "^1.11.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
+  }
+}
