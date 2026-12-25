@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { describeErased, historyKey, moveGit, planGit, readGitState } from "../src/history.ts";
-import { describeGit, describeGitLeft, findNote, retryNote } from "../src/prompts.ts";
+import { describeGit, describeGitLeft, findNote, nameSome, retryNote } from "../src/prompts.ts";
 import { replacedFiles } from "../src/recoverable.ts";
 import { findReport } from "../src/report.ts";
 import { describeCall } from "../src/session.ts";
@@ -46,6 +46,12 @@ test("a long message doesn't crowd out later corrections", () => {
   assert.match(cut, /earlier messages left out/);
   assert.match(cut, /message 19 /);
   assert.doesNotMatch(cut, /message 0 /);
+});
+
+test("names files, but caches last", () => {
+  const caches = Array.from({ length: 30 }, (_, i) => `${i}/__pycache__/`);
+  const names = nameSome([...caches, "settings/.env"]);
+  assert.match(names, /^settings\/\.env, 0\/__pycache__\/, .* and 11 more$/);
 });
 
 test("finds the note", () => {

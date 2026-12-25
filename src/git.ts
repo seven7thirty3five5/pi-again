@@ -8,7 +8,7 @@ export interface Place {
   top: string;
   gitDir?: string;
   index?: string;
-  /** Create files that only the user can read. */
+  /** Create files that only the user can read, and ignore permissions otherwise. */
   private?: boolean;
 }
 
@@ -30,12 +30,20 @@ function run(place: Place, args: string[], input: string | Buffer = "") {
     env.GIT_WORK_TREE = place.top;
   }
   if (place.index) env.GIT_INDEX_FILE = place.index;
-  const config = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
+  const config = [
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    // With other values for these, Git can miss changes to a file it once stored.
+    "core.ignoreStat=false",
+    "core.checkStat=default",
+    "core.trustctime=true",
+    ...(place.private ? ["core.fileMode=false"] : []),
+  ];
 
   return new Promise<{ code: number; stdout: Buffer; stderr: string }>((done) => {
     const options = { cwd: place.top, env, timeout: TIMEOUT_MS };
     const umask = place.private ? process.umask(0o077) : undefined;
-    const child = spawn("git", [...config, ...args], options);
+    const child = spawn("git", [...config.flatMap((each) => ["-c", each]), ...args], options);
     if (umask !== undefined) process.umask(umask);
     const out: Buffer[] = [];
     let stderr = "";

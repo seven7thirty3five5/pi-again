@@ -29,8 +29,127 @@ describe("in Pi", { concurrency: 3 }, () => {
     const copy = brief.match(/\.env was copied to (\S+)/)?.[1] ?? "";
     assert.equal(readFileSync(copy, "utf8"), "KEY=old\n");
     const note = pi.requests.find(isRetry)?.messages[0] ?? "";
-    assert.match(note, /left as they are: \.env, lib\/work\.txt/);
+    assert.match(note, /left as they are: \.env, big\.bin, lib\/work\.txt/);
     assert.deepEqual(pi.errors, []);
+  });
+
+  test("what is gone without a copy is said", async (t) => {
+    const pi = await setUp(t);
+    const work = steps(bash("rm .env"), "done");
+    pi.script = (r) => (r.last.includes("The user ran /") ? NOTE : isRetry(r) ? "done" : work());
+    await pi.start();
+    await pi.prompt("go");
+    await pi.prompt("/redo");
+    const brief = pi.requests.find(isReview)?.last ?? "";
+    assert.match(brief, /gone, and won't be put back for you: \.env\./);
+    assert.match(pi.requests.at(-1)?.messages[0] ?? "", /no snapshot, and are gone: \.env/);
+  });
+
+  test("what the agent moved here from elsewhere isn't lost unasked", async (t) => {
+    const pi = await setUp(t);
+    pi.write("logo.png", "placeholder");
+    pi.write("../logo.png", "LOGO");
+    pi.sh("mkdir src; echo code > src/a; sleep 1");
+    const move = "mv ../logo.png logo.png; mv .env old.env; mv app.txt moved.txt";
+    const work = steps(bash(`${move}; mv src lib; ln -s lib src; echo KEY=new > .env`), "done");
+    const review = steps(bash("cp logo.png ../logo.png"), NOTE);
+    pi.script = (r) => (isRetry(r) ? "done" : isReview(r) ? review() : work());
+    await pi.start();
+    await pi.prompt("go");
+    await pi.prompt("/redo");
+    assert.match(pi.dialogs.at(-1)?.title ?? "", /:\n\n {2}logo\.png\n {2}old\.env\n$/);
+    assert.equal(pi.read("old.env"), "KEY=old");
+    assert.equal(pi.read("logo.png"), "LOGO");
+    assert.equal(pi.read("moved.txt"), undefined);
+    assert.equal(pi.read("src/a"), "code");
+    assert.match(pi.requests.at(-1)?.messages[0] ?? "", /may be the user's[^\n]*old\.env/);
+    assert.deepEqual(pi.errors, []);
+  });
+
+  test("/restart says which of the user's edits a later turn took away", async (t) => {
+    const pi = await setUp(t);
+    pi.script = (r) => {
+      if (r.last.includes("The user ran /")) return NOTE;
+      if (isRetry(r) || r.last.startsWith("tool")) return "done";
+      const two = "mv plan.txt two.txt; rm .key; git add -f .pin";
+      return bash(r.last === "user: one" ? "mkdir out; echo x > out/one.txt" : two);
+    };
+    await pi.start();
+    await pi.prompt("one");
+    pi.write("plan.txt", "PLAN");
+    pi.write(".gitignore", ".env\n.key\n.pin\nout/");
+    pi.write(".key", "KEY");
+    pi.write(".pin", "PIN");
+    await pi.prompt("two");
+    pi.answer = ({ options }) => options.find((option) => option.startsWith("Put these back"));
+    await pi.prompt("/restart");
+    assert.match(pi.dialogs[0]?.title ?? "", /:\n\n {2}\.gitignore\n {2}\.pin\n {2}two\.txt\n$/);
+    assert.equal(pi.sh("git status --porcelain"), "");
+    const note = pi.requests.at(-1)?.messages[0] ?? "";
+    assert.match(note, /no snapshot, and are gone: \.key/);
+    const [, show = ""] = note.match(/deleted them: plan\.txt\. [^`]+`([^`]+)<path>`/) ?? [];
+    assert.equal(pi.sh(`${show}plan.txt`), "PLAN");
+    assert.deepEqual(pi.errors, []);
+  });
+
+  test("a lock that a stopped Git command left there is named", async (t) => {
+    const pi = await setUp(t);
+    const work = steps(bash("echo x > app.txt; git add .; touch .git/index.lock"), "done");
+    const review = steps(bash("rm .git/index.lock"), NOTE);
+    pi.script = (r) => (isRetry(r) ? "done" : isReview(r) ? review() : work());
+    await pi.start();
+    await pi.prompt("go");
+    await pi.prompt("/redo");
+    assert.match(pi.requests.find(isReview)?.last ?? "", /project\/\.git\/index\.lock exists/);
+    assert.equal(pi.sh("git status --porcelain"), "");
+    assert.deepEqual(pi.errors, []);
+  });
+
+  test("snapshots that were cleaned up don't get in the way of new ones", async (t) => {
+    const pi = await setUp(t);
+    pi.script = (r) =>
+      r.last.includes("The user ran /")
+        ? NOTE
+        : isRetry(r) || r.last.startsWith("tool")
+          ? "done"
+          : bash(`echo ${r.last} > app.txt`);
+    await pi.start();
+    await pi.prompt("one");
+    pi.sh(`cd ${pi.agentDir}/pi-again/repos/*; rm index
+      git for-each-ref --format='delete %(refname)' | git update-ref --stdin
+      git prune --expire=now`);
+    await pi.prompt("two");
+    assert.equal(pi.read("app.txt"), "user: two");
+    await pi.prompt("/redo");
+    assert.equal(pi.read("app.txt"), "user: one");
+    assert.deepEqual(pi.errors, []);
+  });
+
+  test("what keeps the files from being put back is said, and reversed", async (t) => {
+    const cases: [when: string, message: RegExp][] = [
+      ["[ -e ../failed ] ||", /NO SPACE$/],
+      ["", /NO SPACE\. Reversing that failed too/],
+    ];
+    for (const [when, message] of cases) {
+      const pi = await setUp(t);
+      const fail = `${when} { touch ../failed; echo NO SPACE >&2; exit 1; }`;
+      pi.beforeGit(`case "$*" in *checkout-index*) ${fail};; esac`);
+      pi.script = (r) =>
+        r.last.includes("The user ran /")
+          ? NOTE
+          : r.last.startsWith("tool")
+            ? "done"
+            : bash("echo x > app.txt; echo x > new.txt; chmod 600 new.txt");
+      await pi.start();
+      await pi.prompt("go");
+      const session = await pi.sessionFile();
+      await pi.prompt("/redo");
+      assert.match(pi.notices.at(-1) ?? "", message);
+      assert.equal(await pi.sessionFile(), session);
+      if (!when) continue;
+      assert.equal(pi.read("app.txt"), "x");
+      assert.equal(pi.sh("stat -c %a new.txt || stat -f %Lp new.txt"), "600");
+    }
   });
 
   test("a message queued until the agent was done is a turn of its own", async (t) => {
@@ -82,7 +201,7 @@ describe("in Pi", { concurrency: 3 }, () => {
     await pi.prompt("go");
     await pi.prompt("go on");
     await pi.prompt("/restart");
-    assert.match(pi.dialogs[0]?.title ?? "", /app\.txt\n\n/);
+    assert.match(pi.dialogs[0]?.title ?? "", /:\n\n {2}app\.txt\n$/);
     assert.equal(pi.read("app.txt"), "useragent");
     assert.equal(pi.read("other.txt"), undefined);
   });
@@ -234,6 +353,8 @@ describe("in Pi", { concurrency: 3 }, () => {
             ? "done"
             : bash("echo agent > app.txt; echo agent > other.txt");
       pi.answer = () => {
+        // Changes each time, but is only asked about again along with another file.
+        pi.write("app.txt", `user ${pi.dialogs.length}`);
         if (pi.dialogs.length === 1) pi.write("other.txt", "PRECIOUS");
         return pick;
       };
@@ -242,10 +363,10 @@ describe("in Pi", { concurrency: 3 }, () => {
       pi.write("app.txt", "user");
       await pi.prompt("/redo");
       assert.equal(pi.dialogs.length, 2);
-      assert.match(pi.dialogs[1]?.title ?? "", /app\.txt\n {2}other\.txt/);
+      assert.match(pi.dialogs[1]?.title ?? "", /other\.txt\n {2}app\.txt/);
       const isKept = pick.startsWith("Leave");
       assert.equal(pi.read("other.txt"), isKept ? "PRECIOUS" : undefined);
-      assert.equal(pi.read("app.txt"), isKept ? "user" : "original");
+      assert.equal(pi.read("app.txt"), isKept ? "user 2" : "original");
       const store = pi.sh(`ls -d ${pi.agentDir}/pi-again/repos/*`);
       const refs = pi.sh(`git --git-dir=${store} for-each-ref --format='%(refname)'`).split("\n");
       const failed = refs.find((ref) => ref.includes("/failed-"));

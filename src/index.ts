@@ -1,5 +1,6 @@
 /** /redo and /restart: undo what went wrong, then try again in a fork that knows what to avoid. */
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { lstat, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -12,6 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { type Backup, backUp, listBackups, pruneBackups } from "./backups.ts";
+import { listPaths, succeeds } from "./git.ts";
 import {
   describeErased,
   findLost,
@@ -20,6 +22,7 @@ import {
   historyKey,
   isMovedAway,
   isSameHead,
+  missingStashes,
   moveGit,
   planGit,
   readGitState,
@@ -29,8 +32,10 @@ import {
   describeBackup,
   describeGit,
   describeGitLeft,
+  describeHeld,
   describePush,
   findNote,
+  nameSome,
   retryNote,
   reviewPrompt,
 } from "./prompts.ts";
@@ -60,6 +65,9 @@ import {
   type Change,
   compare,
   covers,
+  findLeftOut,
+  findMissing,
+  findMoved,
   load,
   openStore,
   projectGitDir,
@@ -70,7 +78,6 @@ import {
   type Store,
   save,
   take,
-  wasLeftOut,
 } from "./snapshots.ts";
 
 type Command = "redo" | "restart";
@@ -86,7 +93,6 @@ interface Handoff {
 const shared = globalThis as { [HANDOFF]?: Handoff };
 
 const MAX_INLINE_ACTIONS = 12_000;
-const MAX_LISTED = 20;
 const STATUS = "pi-again";
 const STOP = "Stop, and stay in this session";
 const UNTOUCHED = "What the agent already undid stays undone. Nothing else was put back.";
@@ -143,8 +149,12 @@ interface Files {
   store: Store;
   before: Snapshot;
   now: Snapshot;
-  /** Files that changed while the agent wasn't working. */
+  /** What the snapshots before these turns left out. */
+  leftOut: Set<string>;
+  /** Files that changed while the agent wasn't working, their ids in Git, and new stashes. */
   others: Set<string>;
+  /** Files that changed between the turns, with the last snapshot that has them like that. */
+  edited: Map<string, Snapshot>;
   /** Whether the staging area, or the rest of Git, changed while the agent wasn't working. */
   indexTouched: boolean;
   gitTouched: boolean;
@@ -153,7 +163,7 @@ interface Files {
 export default function (pi: ExtensionAPI) {
   const stateDir = join(getAgentDir(), "pi-again");
   let store: Store | undefined;
-  let noSnapshot = "none was taken";
+  let noSnapshot = "none was taken, or it was deleted to save space";
   let opened: Promise<void> = Promise.resolve();
 
   let turn: Running | undefined;
@@ -161,6 +171,7 @@ export default function (pi: ExtensionAPI) {
   let latest: Snapshot | undefined;
   let settled: Promise<unknown> = Promise.resolve();
   let warned = false;
+  let cleaned = false;
   /** For each tool call since the agent last spoke, whether it ends the run. */
   let endings: boolean[] = [];
 
@@ -170,8 +181,12 @@ export default function (pi: ExtensionAPI) {
 
   async function snapshot(ctx: ExtensionContext, ended?: number): Promise<Snapshot | undefined> {
     try {
-      if (store) latest = await take(store, latest ? [latest] : [], ended);
-      if (store) return latest;
+      if (store) {
+        // Another session may have cleaned up the last one.
+        const isKept = latest && (await succeeds(store, ["cat-file", "-e", latest.commit]));
+        latest = await take(store, latest && isKept ? [latest] : [], ended);
+        return latest;
+      }
     } catch (error) {
       noSnapshot = errorText(error);
     }
@@ -198,6 +213,10 @@ export default function (pi: ExtensionAPI) {
       await record(id, "before", taken);
       return taken;
     });
+    // Cleaning up isn't urgent, and mustn't delete what the first snapshot builds on.
+    const cleanUp = () => Promise.all([prune(stateDir), pruneBackups(stateDir)]);
+    if (!cleaned) before.then(cleanUp).catch(() => {});
+    cleaned = true;
     turn = { id, prompted, done: false, before };
     pi.appendEntry<Marker>(TURN, { id });
   }
@@ -211,8 +230,6 @@ export default function (pi: ExtensionAPI) {
         noSnapshot = errorText(error);
       },
     );
-    // Cleaning up isn't urgent, and mustn't get in the way.
-    opened.then(() => Promise.all([prune(stateDir), pruneBackups(stateDir)])).catch(() => {});
 
     const handoff = shared[HANDOFF];
     delete shared[HANDOFF];
@@ -536,6 +553,8 @@ export default function (pi: ExtensionAPI) {
       const latest = last && (await load(store, last.id, "after"));
       const now = await take(store, latest ? [before, latest] : [before]);
       const others = new Set<string>();
+      const edited = new Map<string, Snapshot>();
+      const leftOut = new Set(before.leftOut);
       let indexTouched = false;
       let gitTouched = false;
       for (const [i, { marker }] of turns.entries()) {
@@ -548,12 +567,26 @@ export default function (pi: ExtensionAPI) {
           indexTouched = gitTouched = true;
           continue;
         }
-        for (const { path } of await compare(store, after, later)) others.add(path);
+        for (const { path, is } of await compare(store, after, later)) {
+          others.add(path);
+          if (is) others.add(is);
+          if (next && is) edited.set(path, later);
+          else edited.delete(path);
+        }
         for (const path of after.late) others.add(path);
+        if (next) for (const path of later.leftOut) leftOut.add(path);
+        // What it left out may be the user's, even if a later turn made it visible to Git.
+        for (const { path, was } of await compare(store, later, now)) {
+          if (!was && findLeftOut(later.leftOut, path)) others.add(path);
+        }
         indexTouched ||= after.git?.staged !== later.git?.staged;
-        gitTouched ||= historyKey(after.git) !== historyKey(later.git);
+        // A new stash can stay, so it's no reason to leave the rest of Git as it is.
+        const own = missingStashes(later.git, after.git);
+        for (const stash of own) others.add(stash);
+        const stashes = later.git?.stashes.filter((stash) => !own.includes(stash)) ?? [];
+        gitTouched ||= historyKey(after.git) !== historyKey(later.git && { ...later.git, stashes });
       }
-      return { store, before, now, others, indexTouched, gitTouched };
+      return { store, before, now, leftOut, others, edited, indexTouched, gitTouched };
     } catch (error) {
       noSnapshot = `comparing them with the snapshot failed: ${errorText(error)}`;
       return undefined;
@@ -586,15 +619,13 @@ export default function (pi: ExtensionAPI) {
         await writeFile(path, actions, { mode: 0o600 });
         actions = `The list is long, so it is in ${path}. Read all of it.`;
       }
-      const git = files && (await inspectGit(files));
       const content = reviewPrompt({
         command,
         hint,
         prompt: messageText(target.content),
         top: files?.store.top,
         noSnapshot,
-        isGitPutBack: git?.isPutBack ?? false,
-        git: git?.facts ?? [],
+        ...(files && (await inspectGit(files))),
         backups,
         actions,
         sessionFile: session.getSessionFile(),
@@ -619,11 +650,17 @@ export default function (pi: ExtensionAPI) {
 
   /** Works out what the agent has to undo in Git, since most of it is put back for it. */
   async function inspectGit(files: Files) {
-    const { store, before, now, gitTouched } = files;
+    const { store, before, now, leftOut, gitTouched } = files;
     const lost = (await describeLost(files)).map(
       (text) => `${text} If a remote or a copy still has it, get it from there.`,
     );
-    if (!before.git || !now.git) return { isPutBack: false, facts: lost };
+    const stashes = missingStashes(now.git, before.git);
+    const { held, gone } = await findMissing(store, leftOut, stashes);
+    if (!before.git || !now.git) {
+      const found = `Git found no repository in ${store.top} before, so its \`.git\` isn't put back. If you made that and the user hasn't committed to it since, delete it. Otherwise, undo what you did in it.`;
+      return { git: now.git ? [found] : lost, gone };
+    }
+    const tracked = await listPaths({ top: store.top }, []);
     const target = planGit(before.git, now.git);
     const pushes = await findPushes(store.top, before.git, now.git);
     const facts = describeGit(before.git, gitTouched ? now.git : target, gitTouched);
@@ -632,9 +669,17 @@ export default function (pi: ExtensionAPI) {
         "These may have been changed from another working folder of the repository. Undo only what you did yourself.",
       );
     }
+    const lock = join((await projectGitDir(store.top)) ?? "", "index.lock");
+    if (existsSync(lock)) {
+      facts.push(
+        `${lock} exists. Unless a Git command is still running, one was stopped and left it there. Delete it then, since nothing can be staged, committed or put back before that.`,
+      );
+    }
     return {
-      isPutBack: !gitTouched && target !== now.git,
-      facts: [...lost, ...pushes.map(describePush), ...facts],
+      isGitPutBack: !gitTouched && target !== now.git,
+      git: [...lost, ...pushes.map(describePush), ...describeHeld(held), ...facts],
+      gone,
+      unsaved: tracked.paths.filter((path) => before.leftOut.has(path)),
     };
   }
 
@@ -706,6 +751,8 @@ export default function (pi: ExtensionAPI) {
   /** Puts the project's files back, and returns what's left and a way to reverse it. */
   async function restoreFiles(files: Files, target: Turn, ctx: ExtensionCommandContext) {
     const { store, before } = files;
+    const howToSee = ({ commit }: Snapshot) =>
+      `To see one as it was: \`git --git-dir=${store.gitDir} show ${commit}:<path>\`.`;
     const remaining: string[] = [];
     const erased: string[] = [];
     try {
@@ -713,25 +760,26 @@ export default function (pi: ExtensionAPI) {
       let { indexTouched, gitTouched } = files;
       let failed = files.now;
       /** Looks again, since the user can edit files during the review or while a question is open. */
-      const refresh = async () => {
+      const look = async () => {
         const last = failed;
         failed = await take(store, [before, last]);
-        const changes = await compare(store, last, failed);
-        for (const { path } of changes) others.add(path);
-        const isStagedAnew = last.git?.staged !== failed.git?.staged;
-        indexTouched ||= isStagedAnew;
+        for (const { path } of await compare(store, last, failed)) others.add(path);
+        indexTouched ||= last.git?.staged !== failed.git?.staged;
         gitTouched ||= isMovedAway(before.git, last.git, failed.git);
-        return changes.length > 0 || isStagedAnew;
-      };
-      const list = async () => {
+
         const changes = await compare(store, failed, before);
         // These existed before, so the agent only made them visible to Git, or can't be read.
-        const isLost = ({ path, existsAfter }: Change) =>
-          (!existsAfter && wasLeftOut(before, path)) || failed.leftOut.includes(path);
+        const isLost = ({ path, is }: Change) =>
+          (!is && findLeftOut(before.leftOut, path)) || failed.leftOut.has(path);
         // macOS takes names that differ only in case for the same.
         const fold = (path: string) => path.normalize().toLowerCase();
         const all = changes.filter((change) => !isLost(change));
-        const mixed = all.filter(({ path }) => others.has(path));
+        const moved = new Set(await findMoved(store, before, all));
+        // The agent may also have moved a file that the user edited.
+        const mixed = all.filter(
+          ({ path, was = "", is }) =>
+            others.has(path) || moved.has(path) || (!is && others.has(was)),
+        );
         const names = new Set(mixed.map(({ path }) => fold(path)));
         return {
           lost: changes.filter(isLost),
@@ -744,33 +792,48 @@ export default function (pi: ExtensionAPI) {
       const keep = "Leave these as they are";
       const putBack = "Put these back too";
       let choice: string | undefined = keep;
-      await refresh();
-      let found = await list();
-      while (ctx.hasUI && found.mixed.length > 0) {
-        const paths = found.mixed.map(({ path }) => `  ${visible(path)}`).join("\n");
-        choice = await ctx.ui.select(
-          `These files also changed while the agent wasn't working, or during the review, so you may have edited them:\n\n${fit(paths, ctx, 4).text}\n\nPutting them back to before the failed attempt would lose that.`,
+      let found = await look();
+      // A process that keeps writing to a file mustn't bring the question back forever.
+      const asked = new Set<string>();
+      while (ctx.hasUI && found.mixed.some(({ path }) => !asked.has(path))) {
+        const paths = found.mixed.map(({ path }) => path);
+        // New ones first, since not all of them may fit on the screen.
+        const isNew = (path: string) => Number(!asked.has(path));
+        const names = paths.toSorted((a, b) => isNew(b) - isNew(a)).map((path) => `  ${path}`);
+        for (const path of paths) asked.add(path);
+        choice = await selectBelow(
+          `You may have changed these files too, or the agent moved them here from elsewhere. Putting them back to before the failed attempt would lose that:\n\n${names.join("\n")}`,
           [keep, putBack, STOP],
+          ctx,
         );
         if (choice !== keep && choice !== putBack) {
           ctx.ui.notify(`Stopped. ${UNTOUCHED}`, "warning");
           return undefined;
         }
-        if (!(await refresh())) break;
-        found = await list();
+        found = await look();
       }
       let changes = choice === putBack ? found.all : found.apart;
       if (choice === keep && found.mixed.length > 0) {
+        const isOld = found.mixed.some(({ is }) => is);
         remaining.push(
-          `The user may have edited these files, so they were left as they are: ${found.mixed.map(({ path }) => path).join(", ")}`,
+          `These files may be the user's, so they were left as they are: ${nameSome(found.mixed.map(({ path }) => path))}.${isOld ? ` ${howToSee(before)}` : ""}`,
         );
+      }
+      for (const snapshot of new Set(files.edited.values())) {
+        const paths = (await compare(store, snapshot, failed)).map(({ path }) => path);
+        const changed = paths.filter((path) => files.edited.get(path) === snapshot);
+        if (changed.length > 0) {
+          remaining.push(
+            `The user may have edited these between the turns, and a later turn changed or deleted them: ${nameSome(changed)}. ${howToSee(snapshot)}`,
+          );
+        }
       }
       if (found.lost.length > 0) {
         remaining.push(
-          `These files were there before but have no snapshot, so they were left as they are: ${found.lost.map(({ path }) => path).join(", ")}`,
+          `These files may be the user's, but have no snapshot, so they were left as they are: ${nameSome(found.lost.map(({ path }) => path))}`,
         );
       }
-      const unnamed = before.leftOut.filter((path) => path.includes("\ufffd"));
+      const unnamed = [...before.leftOut].filter((path) => path.includes("\ufffd"));
       if (unnamed.length > 0) {
         remaining.push(
           `Names that aren't valid UTF-8 can't be put back, so check whether these changed: ${unnamed.join(", ")}`,
@@ -784,31 +847,33 @@ export default function (pi: ExtensionAPI) {
       const rollBack = async () => {
         // Goes first, since it fails if the user has been at work in the meantime.
         if (moved && gitDir && failed.git) await moveGit(store.top, gitDir, moved, failed.git);
-        const inverse = changes.map(({ path, existsBefore, existsAfter }) => ({
-          path,
-          existsBefore: existsAfter,
-          existsAfter: existsBefore,
-        }));
+        const inverse = changes.map(({ path, was, is }) => ({ path, was: is, is: was }));
         await apply(store, failed, inverse);
         if (isIndexBack) await restoreIndex(store, failed);
       };
       try {
         const skipped = await apply(store, before, changes);
         if (skipped.length > 0) {
+          const isOld = changes.some(({ path, is }) => is && skipped.includes(path));
           changes = changes.filter((change) => !skipped.includes(change.path));
           remaining.push(
-            `These couldn't be put back, because something that isn't in the snapshot is in their place: ${skipped.join(", ")}`,
+            `These couldn't be put back, because they're protected or in use, or something that isn't in the snapshot is in their place: ${nameSome(skipped)}.${isOld ? ` ${howToSee(before)}` : ""}`,
           );
         }
         if (changes.length > 0) {
-          const paths = changes.map(({ path }) => path);
-          const more = paths.length > MAX_LISTED ? ` and ${paths.length - MAX_LISTED} more` : "";
-          erased.push(`Changes to ${paths.slice(0, MAX_LISTED).join(", ")}${more}`);
+          erased.push(`Changes to ${nameSome(changes.map(({ path }) => path))}`);
+        }
+        const stashes = missingStashes(failed.git, before.git);
+        const { held, gone } = await findMissing(store, files.leftOut, stashes);
+        remaining.push(...describeHeld(held));
+        if (gone.length > 0) {
+          remaining.push(`These have no snapshot, and are gone: ${nameSome(gone)}`);
         }
         if (gitDir && before.git && failed.git) {
           let state: GitState = failed.git;
           if (!gitTouched && historyKey(before.git) !== historyKey(failed.git)) {
-            const wanted = planGit(before.git, failed.git);
+            const kept = stashes.filter((stash) => held.has(stash) || others.has(stash));
+            const wanted = planGit(before.git, failed.git, kept);
             const { plan } = await findLost(store.top, wanted, failed.git);
             await moveGit(store.top, gitDir, failed.git, plan);
             state = moved = await readGitState(store.top, gitDir);
@@ -835,10 +900,15 @@ export default function (pi: ExtensionAPI) {
           }
         } else if (before.git) {
           remaining.push("The project was a Git repository, and no longer is.");
+        } else if (gitDir) {
+          remaining.push(`Git found no repository here before, and now finds ${gitDir}.`);
         }
       } catch (error) {
-        await rollBack();
-        throw error;
+        const problem = await rollBack().then(() => undefined, errorText);
+        if (!problem) throw error;
+        throw new Error(
+          `${errorText(error)}. Reversing that failed too (${problem}), so some files may be incomplete. pi-again's README says how to get them from ${store.gitDir}`,
+        );
       }
       return { erased, remaining, rollBack };
     } catch (error) {

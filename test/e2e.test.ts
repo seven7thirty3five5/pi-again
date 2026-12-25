@@ -243,6 +243,8 @@ describe("in Pi", { concurrency: 3 }, () => {
     await pi.prompt("/redo");
     assert.equal(pi.read("app.txt"), "original");
     assert.equal(pi.requests.at(-1)?.last, "user: go");
+    assert.match(pi.requests.find(isReview)?.last ?? "", /its `\.git` isn't put back/);
+    assert.match(pi.requests.at(-1)?.messages[0] ?? "", /now finds \S+\/\.git\./);
     assert.deepEqual(pi.errors, []);
   });
 

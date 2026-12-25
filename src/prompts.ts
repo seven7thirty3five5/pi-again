@@ -1,12 +1,24 @@
 /** The text the agent reads: the review it does after a failure, and the note its successor gets. */
+import { basename } from "node:path";
 import type { Backup } from "./backups.ts";
 import { changedRefs, type GitState, isSameHead, missingStashes, type Push } from "./history.ts";
 import type { Report } from "./report.ts";
 
 const MAX_MESSAGE_CHARS = 2000;
 const MAX_LATER_CHARS = 8000;
+const MAX_LISTED = 20;
 
 const list = (items: string[]) => items.map((item) => `- ${item}`).join("\n");
+
+/** Names files, but not too many. Names that many folders have, such as caches, come last. */
+export function nameSome(paths: string[]): string {
+  const counts = new Map<string, number>();
+  const count = (path: string) => counts.get(basename(path)) ?? 0;
+  for (const path of paths) counts.set(basename(path), count(path) + 1);
+  const shown = paths.toSorted((a, b) => count(a) - count(b)).slice(0, MAX_LISTED);
+  const more = paths.length - shown.length;
+  return shown.join(", ") + (more > 0 ? ` and ${more} more` : "");
+}
 
 export interface Review {
   command: "redo" | "restart";
@@ -18,9 +30,13 @@ export interface Review {
   /** Why there is no snapshot, if there is none. */
   noSnapshot?: string;
   /** Whether commits, branches, tags and stashes are put back too. */
-  isGitPutBack: boolean;
+  isGitPutBack?: boolean;
   /** What else changed in Git, and how to change it back. */
-  git: string[];
+  git?: string[];
+  /** What isn't in the snapshot, and is gone. */
+  gone?: string[];
+  /** Files that Git tracks, but that aren't in the snapshot. */
+  unsaved?: string[];
   backups: Backup[];
   actions: string;
   sessionFile?: string;
@@ -34,24 +50,28 @@ export function describeBackup({ path, copy, existed }: Backup): string {
 }
 
 export function reviewPrompt(review: Review): string {
-  const { command, hint, prompt, top, noSnapshot, git, backups, actions } = review;
+  const { command, hint, prompt, top, noSnapshot, backups, actions } = review;
+  const { git = [], gone = [], unsaved = [] } = review;
   const scope = command === "redo" ? "your last turn" : "this whole session";
   const history = review.isGitPutBack
     ? `, and so are local commits, branches, tags, stashes and merges${
-        review.git.length > 0 ? ", except for those listed further down" : ""
+        git.length > 0 ? ", except for those listed further down" : ""
       }`
     : "";
   const undo = [
     top
       ? `The files in ${top} are put back automatically once you finish${history}, so leave all of \
-that alone. It doesn't cover files Git ignores, \`node_modules\`, \`.venv\`, files over 10 MB, Git \
-repositories nested inside it, or Git's config and hooks. If you changed any of those, undo it \
-yourself.`
+that alone. It doesn't cover files Git ignores, \`node_modules\`, \`.venv\`, files over 10 MB that \
+Git doesn't track, Git repositories nested inside it, permissions of folders, or Git's config \
+(which has each branch's upstream) and hooks${
+          unsaved.length > 0 ? `, nor these: ${nameSome(unsaved)}` : ""
+        }. If you changed any of those, undo it yourself.`
       : `There is no snapshot of the project's files (${noSnapshot}), so undo your changes to them \
 yourself, by reversing the edits you made.`,
-    `Undo every other lasting effect: installed packages, processes still \
-running, files elsewhere, databases, containers, remote services. Work through this list of the \
-calls that may have changed something:\n\n<calls>\n${actions || "(none)"}\n</calls>\n`,
+    `Undo every other lasting effect: installed packages (without changing files like \
+\`package.json\`, if those are put back), processes still running, files elsewhere (also those \
+you moved into the project), databases, containers, remote services, tags you pushed. Work through \
+this list of the calls that may have changed something:\n\n<calls>\n${actions || "(none)"}\n</calls>\n`,
   ];
   if (review.sessionFile) {
     undo.push(
@@ -65,6 +85,13 @@ in ${review.sessionFile}. Search it for what you need.`,
     );
   }
   undo.push(...git);
+  if (gone.length > 0) {
+    undo.push(
+      `These are gone, and won't be put back for you: ${nameSome(gone)}. If you deleted, moved or \
+committed one that an install or a build can't make again, put it back, and if you can't, report it \
+as permanent.`,
+    );
+  }
   if (backups.length > 0) {
     undo.push(
       `This is how some files outside the snapshot were just before your write or edit tool first \
@@ -278,6 +305,13 @@ export function describeGit(before: GitState, now: GitState, mixed: boolean): st
   return facts;
 }
 
+/** Says which stashes have something the snapshot doesn't, and how to get it from there. */
+export const describeHeld = (held: Map<string, string[]>) =>
+  [...held].map(
+    ([stash, paths]) =>
+      `The stash ${short(stash)} is kept, since it has these, which aren't in the snapshot and are missing or different on disk: ${nameSome(paths)}. If the stash has the right version of one, get it with \`git restore --overlay --source=${stash}^3 -- :/:<path>\`, or with \`--source=${stash}\` if that fails. Don't drop the stash before that.`,
+  );
+
 /** Says how to take back what was pushed. */
 export function describePush({ remote, branch, was, is, isShared }: Push): string {
   if (!is) {
@@ -307,8 +341,10 @@ export function describeGitLeft(before: GitState, now: GitState, isIndexBack: bo
       `Stashes are gone, which \`git stash store <commit>\` puts back: ${gone.join(", ")}.`,
     );
   }
-  if (missingStashes(now, before).length > 0)
-    left.push("There are stashes that weren't there before.");
+  const added = missingStashes(now, before);
+  if (added.length > 0) {
+    left.push(`These stashes weren't there before: ${added.map(short).join(", ")}.`);
+  }
   if (before.operation?.name !== now.operation?.name) {
     if (before.operation) {
       const { name, commit } = before.operation;

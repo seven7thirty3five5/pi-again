@@ -27,9 +27,12 @@ import { git, gitBytes, listPaths, maybe, type Place, splitNul, succeeds } from 
 import { type GitState, readGitState, writeIndex } from "./history.ts";
 
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
+/** Files that Git tracks can be bigger, up to this much together. */
+const MAX_BIG_BYTES = 100 * 1024 * 1024;
 const MAX_FILES = 100_000;
 const MAX_BYTES = 2 * 1024 * 1024 * 1024;
-export const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+export const MAX_AGE_MS = 30 * DAY_MS;
 
 /** Folders that are left out even if Git doesn't ignore them. */
 const SKIP = ["--exclude=node_modules/", "--exclude=.venv/"];
@@ -42,12 +45,14 @@ export interface Store {
   gitDir: string;
   /** The folder it covers: the project's repository, or else Pi's working directory. */
   top: string;
+  /** Set once storing big files failed, as it does if something keeps writing to one. */
+  skipsBig?: boolean;
 }
 
 export interface Snapshot {
   commit: string;
   /** What existed but isn't in the snapshot. Folders end in a slash. */
-  leftOut: string[];
+  leftOut: Set<string>;
   /** Files that changed between the end of the turn and this snapshot of it. */
   late: string[];
   /** Permissions that Git doesn't keep, where they aren't the usual ones. */
@@ -58,8 +63,9 @@ export interface Snapshot {
 
 export interface Change {
   path: string;
-  existsBefore: boolean;
-  existsAfter: boolean;
+  /** What Git calls the content before and after. Undefined if there's no such file then. */
+  was?: string;
+  is?: string;
 }
 
 /** Opens the store for the project at `cwd`, and creates it if needed. */
@@ -121,6 +127,7 @@ async function listFiles(store: Store, project: boolean, bases: Snapshot[], ende
     listPaths(place, others),
     listPaths(place, [...others, "--ignored", "--directory"]),
   ]);
+  const inGit = new Set(tracked.paths);
   const listed = new Set([...tracked.paths, ...untracked.paths]);
   // A file from an earlier snapshot stays in, even if it's now ignored or has grown.
   const kept = new Set<string>();
@@ -135,7 +142,8 @@ async function listFiles(store: Store, project: boolean, bases: Snapshot[], ende
     sorted.filter((path, i) => !(path.endsWith("/") && sorted[i + 1]?.startsWith(path))),
   );
   for (const folder of untracked.unreadable) leftOut.add(folder);
-  const unreadable = new Set<string>();
+  /** What can't be stored now, even if an earlier snapshot has it. */
+  const unsaved = new Set<string>();
 
   const paths = [...new Set([...listed, ...kept])];
   if (paths.length > MAX_FILES) throw new Error(`there are more than ${MAX_FILES} files`);
@@ -143,7 +151,17 @@ async function listFiles(store: Store, project: boolean, bases: Snapshot[], ende
   const files: string[] = [];
   const late: string[] = [];
   const modes: Record<string, number> = {};
+  const big: [path: string, info: Stats][] = [];
   let bytes = 0;
+  let hasBig = false;
+  const add = (path: string, info: Stats) => {
+    files.push(path);
+    bytes += info.size;
+    hasBig ||= info.size > MAX_FILE_BYTES;
+    if (info.mtimeMs > ended) late.push(path);
+    const mode = info.mode & 0o777;
+    if (info.isFile() && mode !== usualMode(mode)) modes[path] = mode;
+  };
   for (let i = 0; i < paths.length; i += 256) {
     await Promise.all(
       paths.slice(i, i + 256).map(async (path) => {
@@ -157,7 +175,7 @@ async function listFiles(store: Store, project: boolean, bases: Snapshot[], ende
           if (info.isFile()) await access(full, constants.R_OK);
         } catch (error) {
           const { code = "" } = error as NodeJS.ErrnoException;
-          if (code !== "ENOENT" && code !== "ENOTDIR") unreadable.add(path);
+          if (code !== "ENOENT" && code !== "ENOTDIR") unsaved.add(path);
           return;
         }
         if (info.isDirectory()) {
@@ -165,20 +183,19 @@ async function listFiles(store: Store, project: boolean, bases: Snapshot[], ende
           const nested = existsSync(join(full, ".git"));
           if (nested) leftOut.add(path.endsWith("/") ? path : `${path}/`);
         } else if (!info.isFile() && !info.isSymbolicLink()) leftOut.add(path);
-        else if (info.size > MAX_FILE_BYTES && !kept.has(path)) leftOut.add(path);
-        else {
-          files.push(path);
-          if (info.mtimeMs > ended) late.push(path);
-          bytes += info.size;
-          const mode = info.mode & 0o777;
-          if (info.isFile() && mode !== usualMode(mode)) modes[path] = mode;
-        }
+        else if (info.size <= MAX_FILE_BYTES || (kept.has(path) && !store.skipsBig)) {
+          add(path, info);
+        } else if (inGit.has(path) || kept.has(path)) big.push([path, info]);
+        else leftOut.add(path);
       }),
     );
   }
   if (bytes > MAX_BYTES) throw new Error("the files are bigger than 2 GB together");
+  const bigBytes = big.reduce((sum, [, { size }]) => sum + size, 0);
+  const hasRoom = bigBytes <= MAX_BIG_BYTES && bytes + bigBytes <= MAX_BYTES && !store.skipsBig;
+  for (const [path, info] of big) hasRoom ? add(path, info) : unsaved.add(path);
   const without = [...leftOut].filter((path) => !kept.has(path));
-  return { files, late, modes, leftOut: [...new Set([...without, ...unreadable])] };
+  return { files, hasBig, late, modes, leftOut: new Set([...without, ...unsaved]) };
 }
 
 const usualMode = (mode: number) => (mode & 0o100 ? 0o755 : 0o644);
@@ -227,7 +244,7 @@ export async function take(
   ended = Number.POSITIVE_INFINITY,
 ): Promise<Snapshot> {
   const gitDir = await projectGitDir(store.top);
-  const { files, late, leftOut, modes } = await listFiles(store, !!gitDir, bases, ended);
+  const { files, hasBig, late, leftOut, modes } = await listFiles(store, !!gitDir, bases, ended);
   const tree = await withIndex(store, async (place) => {
     const wanted = new Set(files);
     const stale = splitNul(await git(place, ["ls-files", "-z"])).filter((p) => !wanted.has(p));
@@ -241,7 +258,11 @@ export async function take(
       await rename(place.index, join(store.gitDir, "index"));
     }
     return written;
+  }).catch((error) => {
+    if (!hasBig) throw error;
+    store.skipsBig = true;
   });
+  if (!tree) return take(store, bases, ended);
 
   const state = gitDir ? await readGitState(store.top, gitDir) : undefined;
   const index = gitDir && (await readFile(join(gitDir, "index")).catch(() => undefined));
@@ -250,7 +271,7 @@ export async function take(
   const entries = [
     `100644 blob ${await blob(JSON.stringify(state ?? null))}\tgit`,
     `100644 blob ${await blob(JSON.stringify(modes))}\tmodes`,
-    `100644 blob ${await blob(leftOut.join("\0"))}\tleft-out`,
+    `100644 blob ${await blob([...leftOut].join("\0"))}\tleft-out`,
     ...(index ? [`100644 blob ${await blob(index)}\tindex`] : []),
     ...(late.length > 0 ? [`100644 blob ${await blob(late.join("\0"))}\tlate`] : []),
   ];
@@ -277,63 +298,160 @@ export async function load(store: Store, id: string, slot: string): Promise<Snap
   const commit = await maybe(store, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
   if (!commit) return undefined;
   const state = JSON.parse(await git(store, ["cat-file", "blob", `${commit}^:git`]));
-  const leftOut = splitNul(await git(store, ["cat-file", "blob", `${commit}^:left-out`]));
+  const leftOut = new Set(splitNul(await git(store, ["cat-file", "blob", `${commit}^:left-out`])));
   const modes = JSON.parse(await git(store, ["cat-file", "blob", `${commit}^:modes`]));
   const late = splitNul((await maybe(store, ["cat-file", "blob", `${commit}^:late`])) ?? "");
   return { commit, late, leftOut, modes, git: state ?? undefined };
 }
 
 export async function compare(store: Store, from: Snapshot, to: Snapshot): Promise<Change[]> {
-  const args = ["diff-tree", "-r", "-z", "--name-status", "--no-renames", from.commit, to.commit];
+  const args = ["diff-tree", "-r", "-z", "--no-renames", from.commit, to.commit];
   const fields = splitNul(await git(store, args));
   const changes: Change[] = [];
   for (let i = 0; i + 1 < fields.length; i += 2) {
-    changes.push({
-      path: fields[i + 1] ?? "",
-      existsBefore: fields[i] !== "A",
-      existsAfter: fields[i] !== "D",
-    });
+    const [, , ...ids] = fields[i]?.split(" ") ?? [];
+    const [was, is] = ids.map((id) => (/^0+$/.test(id) ? undefined : id));
+    changes.push({ path: fields[i + 1] ?? "", was, is });
+  }
+  // Git itself only compares whether a file is executable.
+  const known = new Set(changes.map(({ path }) => path));
+  const differ = [...new Set([...Object.keys(from.modes), ...Object.keys(to.modes)])].filter(
+    (path) => !known.has(path) && from.modes[path] !== to.modes[path],
+  );
+  // If a file vanished before it could be stored, a snapshot has nothing but its permissions.
+  for (const { path, id } of differ.length > 0 ? await listEntries(store, to, differ) : []) {
+    changes.push({ path, was: id, is: id });
   }
   return changes;
 }
 
-/** Whether a path was left out of a snapshot, by itself or with its folder. */
-export const wasLeftOut = (snapshot: Snapshot, path: string) =>
-  snapshot.leftOut.some((left) => left === path || (left.endsWith("/") && path.startsWith(left)));
+/** Lists what a snapshot has, or only what it has at some paths. */
+async function listEntries(store: Store, snapshot: Snapshot, paths?: string[]) {
+  const wanted = paths && new Set(paths);
+  const lines = splitNul(await git(store, ["ls-tree", "-r", "-z", snapshot.commit]));
+  const entries = lines.map((line) => {
+    const tab = line.indexOf("\t");
+    const [mode = "", , id = ""] = line.slice(0, tab).split(" ");
+    return { line, mode, id, path: line.slice(tab + 1) };
+  });
+  return wanted ? entries.filter(({ path }) => wanted.has(path)) : entries;
+}
+
+/** Finds what was left out at a path: the file itself, or a folder it's in. */
+export function findLeftOut(leftOut: Set<string>, path: string): string | undefined {
+  for (let end = path.length; end > 0; end = path.lastIndexOf("/", end - 2) + 1) {
+    if (leftOut.has(path.slice(0, end))) return path.slice(0, end);
+  }
+}
+
+/** Finds what was left out and is gone, or that only one of the stashes still has. */
+export async function findMissing(store: Store, leftOut: Set<string>, stashes: string[]) {
+  const held = await findHeld(store, leftOut, stashes);
+  const stashed = new Set([...held.values()].flat());
+  // A name that isn't valid UTF-8 can't be looked up.
+  const paths = [...leftOut].filter((path) => !stashed.has(path) && !path.includes("\ufffd"));
+  const infos = await look(store, paths);
+  return { held, gone: paths.filter((_, i) => !infos[i]) };
+}
+
+const look = (store: Store, paths: string[]) =>
+  Promise.all(paths.map((path) => lstatIfAny(join(store.top, path))));
+
+/** Finds the stashes that have something that was left out, unless the disk has it too. */
+async function findHeld(store: Store, leftOut: Set<string>, stashes: string[]) {
+  const held = new Map<string, string[]>();
+  const place = { top: store.top, index: join(store.gitDir, `${randomUUID()}.index`) };
+  const args = ["diff-tree", "-r", "-z", "--root", "--no-commit-id", "--no-renames"];
+  for (const stash of stashes) {
+    const entries: string[] = [];
+    // A stash keeps untracked files in a commit of their own.
+    for (const range of [`${stash}^1..${stash}`, `${stash}^3`]) {
+      const fields = splitNul((await maybe(place, [...args, range])) ?? "");
+      for (let i = 0; i + 1 < fields.length; i += 2) {
+        const [, mode, , id] = fields[i]?.split(" ") ?? [];
+        const path = fields[i + 1] ?? "";
+        if (findLeftOut(leftOut, path)) entries.push(`${mode} ${id}\t${path}`);
+      }
+    }
+    if (entries.length === 0) continue;
+    try {
+      await git(place, ["update-index", "-z", "--index-info"], entries.join("\0"));
+      await maybe(place, ["update-index", "-q", "--refresh"]);
+      const missing = splitNul(await git(place, ["diff-files", "-z", "--name-only"]));
+      const paths = new Set(missing.map((path) => findLeftOut(leftOut, path) ?? path));
+      if (paths.size > 0) held.set(stash, [...paths]);
+    } finally {
+      await rm(place.index, { force: true });
+    }
+  }
+  return held;
+}
 
 /**
- * Applies the changes that lead to `target`, and returns the paths it had to
- * skip because something that isn't in any snapshot is in their place.
+ * Finds files that were moved here from where there's no snapshot of them, so they may be
+ * the only copy. They're older than the snapshot from `before`, which doesn't have them.
+ */
+export async function findMoved(store: Store, before: Snapshot, changes: Change[]) {
+  const taken = Number(await git(store, ["show", "-s", "--format=%ct", before.commit])) * 1000;
+  const paths = changes.map(({ path }) => path);
+  const infos = await look(store, paths);
+  const sizes = new Set<number>();
+  const old = changes.filter(({ was }, i) => {
+    const info = infos[i];
+    // What was in an archive has an old date as well, but was born just now.
+    const isOld = was && info && Math.max(info.mtimeMs, info.birthtimeMs) < taken;
+    if (isOld) sizes.add(info.size);
+    return isOld;
+  });
+  if (old.length === 0) return [];
+  const known = new Set((await listEntries(store, before)).map(({ id }) => id));
+  // It isn't the only copy if the agent has put one back where it was.
+  const leftOut = [...before.leftOut];
+  const there = await look(store, leftOut);
+  const alike = leftOut.filter((_, i) => there[i]?.isFile() && sizes.has(there[i].size));
+  const args = ["hash-object", "--no-filters", "--stdin-paths"];
+  const ids = alike.length > 0 ? await git(store, args, alike.join("\n")).catch(() => "") : "";
+  for (const id of ids.split("\n")) known.add(id);
+  return old.filter(({ was = "" }) => !known.has(was)).map(({ path }) => path);
+}
+
+/**
+ * Applies the changes that lead to `target`, and returns the paths it had to skip, because something
+ * that isn't in any snapshot is in their place, or because they're protected, like a container's.
  */
 export async function apply(store: Store, target: Snapshot, changes: Change[]): Promise<string[]> {
-  // Deletes come first, since a file may be where a folder has to go, or the reverse.
-  for (const { path } of changes.filter((change) => !change.existsAfter)) {
-    if (await isBlocked(store.top, path)) continue;
-    await rm(join(store.top, path), { force: true });
-    await removeEmptyFolders(store.top, dirname(path));
+  // Deletes come first, since a file may be where a folder has to go, or the reverse, and since
+  // the disk may be full. Both versions of each file are in the store.
+  const skipped: string[] = [];
+  for (const { path, was, is } of changes) {
+    if (was === is || (await isBlocked(store.top, path))) continue;
+    // A new file can stay. If an old one can't make way for what it was, writing that fails below.
+    await rm(join(store.top, path), { force: true }).catch(() => is || skipped.push(path));
+    if (!is) await removeEmptyFolders(store.top, dirname(path));
   }
   const writes: string[] = [];
-  const skipped: string[] = [];
-  for (const { path } of changes.filter((change) => change.existsAfter)) {
+  for (const { path } of changes.filter(({ is }) => is)) {
     (await isBlocked(store.top, path)) ? skipped.push(path) : writes.push(path);
   }
   if (writes.length > 0) {
-    await withIndex(store, async (place) => {
-      const wanted = new Set(writes);
-      const listed = splitNul(await git(store, ["ls-tree", "-r", "-z", target.commit]));
-      const entries = listed.filter((line) => wanted.has(line.slice(line.indexOf("\t") + 1)));
+    await withIndex(store, async (scratch) => {
+      const place = { ...scratch, private: true };
+      const entries = await listEntries(store, target, writes);
       await git(place, ["read-tree", "--empty"]);
-      await git(place, ["update-index", "-z", "--index-info"], entries.join("\0"));
+      const lines = entries.map(({ line }) => line);
+      await git(place, ["update-index", "-z", "--index-info"], lines.join("\0"));
       for (const folder of new Set(writes.map(dirname))) {
         await mkdir(join(store.top, folder), { recursive: true });
       }
-      const args = ["checkout-index", "-f", "-z", "--stdin"];
-      await git({ ...place, private: true }, args, writes.join("\0"));
-      for (const entry of entries) {
-        const path = entry.slice(entry.indexOf("\t") + 1);
-        if (entry.startsWith("120000")) continue; // A symlink.
-        const mode = target.modes[path] ?? (entry.startsWith("100755") ? 0o755 : 0o644);
-        await chmod(join(store.top, path), mode);
+      // Git then leaves alone what has the right content already.
+      await maybe(place, ["update-index", "-q", "--refresh"]);
+      await git(place, ["checkout-index", "-f", "-z", "--stdin"], writes.join("\0"));
+      for (const { mode, path } of entries) {
+        if (mode === "120000") continue; // A symlink.
+        const wanted = target.modes[path] ?? (mode === "100755" ? 0o755 : 0o644);
+        const full = join(store.top, path);
+        if (((await lstat(full)).mode & 0o777) === wanted) continue;
+        await chmod(full, wanted).catch(() => skipped.push(path)); // Only its owner can do this.
       }
       await maybe(place, ["update-index", "-q", "--refresh"]);
       const missed = splitNul(await git(place, ["diff-files", "-z", "--name-only"]));
@@ -369,7 +487,8 @@ async function removeEmptyFolders(top: string, folder: string): Promise<void> {
 export async function restoreIndex(store: Store, snapshot: Snapshot): Promise<boolean> {
   const gitDir = await projectGitDir(store.top);
   if (!gitDir || !snapshot.git) return false;
-  if (await maybe({ top: store.top }, ["config", "core.splitIndex"])) return false;
+  const isSplit = await maybe({ top: store.top }, ["config", "--type=bool", "core.splitIndex"]);
+  if (isSplit === "true") return false;
   const name = `${snapshot.commit}^:index`;
   if (await succeeds(store, ["cat-file", "-e", name])) {
     const index = await gitBytes(store, ["cat-file", "blob", name]);
@@ -402,18 +521,20 @@ export async function covers(
   if (!real.startsWith(store.top + sep)) return false;
   const inside = relative(store.top, real).split(sep).join("/");
   if (/(^|\/)(\.git|node_modules|\.venv)(\/|$)/.test(inside)) return false;
-  if (wasLeftOut(before, inside)) return false;
+  if (findLeftOut(before.leftOut, inside)) return false;
   for (let folder = dirname(real); folder !== store.top; folder = dirname(folder)) {
     if (existsSync(join(folder, ".git"))) return false;
   }
   const info = await lstatIfAny(real);
-  if (info && info.size > MAX_FILE_BYTES) return false;
+  if (info && info.size > MAX_FILE_BYTES) {
+    return succeeds(store, ["cat-file", "-e", `${before.commit}:${inside}`]);
+  }
   const project = (await projectGitDir(store.top)) !== undefined;
   const place = project ? { top: store.top } : store;
   return !(await succeeds(place, ["check-ignore", "-q", "--", inside]));
 }
 
-/** Deletes snapshots older than 30 days, of every project. */
+/** Deletes snapshots older than 30 days, or a day in a project whose snapshots take up too much. */
 export async function prune(stateDir: string, now = Date.now()): Promise<void> {
   const root = join(stateDir, "repos");
   for (const name of await readdir(root).catch(() => [])) {
@@ -421,7 +542,12 @@ export async function prune(stateDir: string, now = Date.now()): Promise<void> {
     const format = "--format=%(committerdate:unix) %(refname)";
     const refs = (await maybe(store, ["for-each-ref", format, "refs/pi-again/"])) ?? "";
     const all = refs.split("\n").filter(Boolean);
-    const stale = all.filter((line) => Number(line.split(" ")[0]) * 1000 < now - MAX_AGE_MS);
+    const sizes = ((await maybe(store, ["count-objects", "-v"])) ?? "").matchAll(
+      /^size.*: (\d+)/gm,
+    );
+    const kilobytes = [...sizes].reduce((sum, [, size]) => sum + Number(size), 0);
+    const maxAge = kilobytes * 1024 > MAX_BYTES ? DAY_MS : MAX_AGE_MS;
+    const stale = all.filter((line) => Number(line.split(" ")[0]) * 1000 < now - maxAge);
     const { mtimeMs } = await stat(store.gitDir);
     if (stale.length === all.length && mtimeMs < now - MAX_AGE_MS) {
       await rm(store.gitDir, { recursive: true, force: true });
@@ -433,8 +559,9 @@ export async function prune(stateDir: string, now = Date.now()): Promise<void> {
       }
       const commands = stale.map((line) => `delete ${line.split(" ")[1]}\n`).join("");
       await git(store, ["update-ref", "--stdin"], commands);
-      // Another session may be storing files that no snapshot refers to yet.
-      await git(store, ["gc", "--quiet", "--prune=1.hour.ago"]);
+      // Another session may be storing files that no snapshot refers to yet. Without the
+      // limit, versions of a big file would take gigabytes of memory.
+      await git(store, ["-c", "pack.windowMemory=100m", "gc", "--quiet", "--prune=1.hour.ago"]);
     }
   }
 }

@@ -51,8 +51,8 @@ The agent undoes things without asking if that can be reversed in turn, which th
 and not the agent:
 
 - commands that only read
-- replacing or deleting a single file in the project, or one it had changed elsewhere, since a copy
-  is made first, which the new session's note lists
+- replacing or deleting single files in the project, or ones it had changed elsewhere, since they're
+  copied first, and the new session's note lists the copies
 
 It asks about everything else, such as a force-push, an uninstall, stopping a process, or any
 command it doesn't know.
@@ -60,17 +60,20 @@ command it doesn't know.
 ## What to know
 
 - **Your own edits.** Files that changed while the agent wasn't working, or during the review, are
-  listed, and you choose whether to keep them. An edit you make while the failed turn runs can't be
-  told apart from the agent's, nor can one by another session in the same folder.
-- **Your own commits.** If branches, tags or stashes changed while the agent wasn't working, none of
-  them are put back automatically. The agent undoes its own, and asks you each time.
+  listed, and you choose whether to keep them. So are older files that the agent moved into the
+  project from elsewhere on the same disk, since they may be the only copy. An edit you make while
+  the failed turn runs can't be told apart from the agent's, nor can one by another session in the
+  same folder.
+- **Your own commits.** If branches or tags changed while the agent wasn't working, or a stash went
+  away, none of them are put back automatically. The agent undoes its own, and asks you each time.
 - **Other worktrees.** If the repository has any, only the branch you're on is put back
   automatically, along with branches and tags that were deleted. The agent undoes the rest.
 - **Removed commits** can still be found with `git reflog` until Git cleans them up.
-- **Not in the snapshot:** files Git ignores, `node_modules`, `.venv`, repositories nested in the
-  project, and new files over 10 MB. The agent has to undo those itself. If its write or edit tool is
+- **Not in the snapshot:** files Git ignores, `node_modules`, `.venv`, new repositories and those
+  nested in the project, permissions of folders, and files over 10 MB, unless Git tracks them and
+  they're under 100 MB together. The agent has to undo those itself. If its write or edit tool is
   about to change such a file, or one outside the project, the original is copied first, unless it's
-  over 10 MB.
+  over 10 MB. If only a stash still has one, the stash is kept.
 - **Turns from before you installed this** have no snapshot, so the agent undoes them by hand.
 - **Big projects** have no snapshots, which means over 100,000 files or 2 GB. Neither does your home
   folder.
@@ -101,7 +104,8 @@ git --git-dir="$store" show <refname>:path/to/file > copy-of-file
 
 Everything is in `~/.pi/agent/pi-again/`: the snapshots, which hold a compressed copy of your
 project's files, and the copies of single files, which can include secrets such as `.env`. Your own
-repository isn't used for it. What is older than 30 days is deleted when Pi starts.
+repository isn't used for it. What is older than 30 days is deleted, or than a day if the project's
+snapshots take up over 2 GB.
 
 ## Development
 

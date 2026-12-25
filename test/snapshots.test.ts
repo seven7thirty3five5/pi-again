@@ -11,6 +11,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -23,6 +24,7 @@ import {
   apply,
   compare,
   covers,
+  findLeftOut,
   load,
   openStore,
   prune,
@@ -31,7 +33,6 @@ import {
   type Store,
   save,
   take,
-  wasLeftOut,
 } from "../src/snapshots.ts";
 
 const root = mkdtempSync(join(tmpdir(), "pi-again-test-"));
@@ -166,9 +167,15 @@ test("knows what it left out, and what existed under it", async () => {
   mkdirSync(join(cwd, "node_modules"));
   write("node_modules/a", "x");
   const before = await take(store);
-  assert.deepEqual(before.leftOut.toSorted(), [".env", "big", "dist/", "lib/", "node_modules/"]);
-  assert.equal(wasLeftOut(before, "dist/b"), true);
-  assert.equal(wasLeftOut(before, "distant"), false);
+  assert.deepEqual([...before.leftOut].toSorted(), [
+    ".env",
+    "big",
+    "dist/",
+    "lib/",
+    "node_modules/",
+  ]);
+  assert.equal(findLeftOut(before.leftOut, "dist/b"), "dist/");
+  assert.equal(findLeftOut(before.leftOut, "distant"), undefined);
 });
 
 test("still covers a file that became ignored or grew", async () => {
@@ -186,6 +193,60 @@ test("still covers a file that became ignored or grew", async () => {
   await apply(store, now, await compare(store, before, now));
   assert.equal(read("notes"), "new");
   assert.equal(statSync(join(store.top, "db")).size, 10 * 1024 * 1024 + 1);
+});
+
+test("covers big files that Git tracks, unless they're too big together", async () => {
+  const { cwd, sh, write, read, store } = await setUp();
+  const big = "x".repeat(10 * 1024 * 1024 + 1);
+  write("tracked", big);
+  write("untracked", big);
+  sh("git add tracked && git commit -qm first");
+  const before = await take(store);
+  assert.deepEqual([...before.leftOut], ["untracked"]);
+  assert.equal(await covers(store, before, cwd, "tracked"), true);
+  assert.equal(await covers(store, before, cwd, "untracked"), false);
+  sh("git rm -q tracked && git commit -qm second");
+  await putBack(store, before);
+  assert.equal(read("tracked").length, big.length);
+
+  write("huge", "x");
+  sh("git add huge tracked");
+  truncateSync(join(cwd, "huge"), 100 * 1024 * 1024);
+  assert.deepEqual([...(await take(store)).leftOut].toSorted(), ["huge", "tracked", "untracked"]);
+});
+
+test("leaves big files out once they can't be stored", async () => {
+  const { cwd, sh, write, read, store } = await setUp();
+  write("a", "old");
+  write("database", "x".repeat(11 * 1024 * 1024));
+  sh("git add .");
+  const before = await take(store);
+  write("a", "new");
+  // Git gives up if something writes to a file while it's stored.
+  mkdirSync(join(cwd, "../bin"));
+  const fail = '*--add*) cat > ../in; grep -q database ../in && exit 1; exec git "$@" < ../in';
+  const script = `#!/bin/sh\nPATH="\${PATH#*:}"\ncase "$*" in ${fail};; esac\nexec git "$@"\n`;
+  writeFileSync(join(cwd, "../bin/git"), script, { mode: 0o755 });
+  const { PATH } = process.env;
+  process.env.PATH = `${join(cwd, "../bin")}:${PATH}`;
+  try {
+    const now = await take(store, [before]);
+    assert.deepEqual([...now.leftOut], ["database"]);
+    await apply(store, before, (await compare(store, now, before)).slice(0, 1));
+  } finally {
+    process.env.PATH = PATH;
+  }
+  assert.equal(read("a"), "old");
+});
+
+test("notices changes even if Git is set to trust its index", async () => {
+  const { sh, write, read, store } = await setUp();
+  sh(`git --git-dir=${store.gitDir} config core.ignoreStat true`);
+  write("a", "old");
+  const before = await take(store);
+  write("a", "new");
+  await putBack(store, before);
+  assert.equal(read("a"), "old");
 });
 
 test("puts back names that differ only in case, also on macOS", async () => {
@@ -219,7 +280,7 @@ test("puts back a folder that was replaced by a link", async () => {
 });
 
 test("puts permissions back", async () => {
-  const { cwd, write, store } = await setUp();
+  const { cwd, write, read, store } = await setUp();
   const files = { key: 0o600, fixed: 0o444, script: 0o700, plain: 0o644 };
   for (const [path, mode] of Object.entries(files)) {
     write(path, "x");
@@ -228,13 +289,24 @@ test("puts permissions back", async () => {
   const before = await take(store);
   await save(store, "id", "before", before);
   assert.deepEqual((await load(store, "id", "before"))?.modes, before.modes);
-  for (const path of Object.keys(files)) {
-    rmSync(join(cwd, path));
-    write(path, "y");
-  }
-  await putBack(store, before);
-  for (const [path, mode] of Object.entries(files)) {
-    assert.equal(statSync(join(cwd, path)).mode & 0o777, mode, path);
+  // A file that vanished while a snapshot was taken.
+  before.modes.vanished = 0o600;
+  const { ino } = statSync(join(cwd, "plain"));
+  const changes = [
+    (path: string) => chmodSync(join(cwd, path), 0o640),
+    (path: string) => {
+      if (path === "plain") assert.equal(statSync(join(cwd, path)).ino, ino, "wasn't rewritten");
+      rmSync(join(cwd, path));
+      write(path, "y");
+    },
+  ];
+  for (const change of changes) {
+    for (const path of Object.keys(files)) change(path);
+    await putBack(store, before);
+    for (const [path, mode] of Object.entries(files)) {
+      assert.equal(statSync(join(cwd, path)).mode & 0o777, mode, path);
+      assert.equal(read(path), "x");
+    }
   }
 });
 
@@ -247,8 +319,22 @@ test("a folder it can't read counts as left out", { skip: process.getuid?.() ===
   chmodSync(join(cwd, "locked"), 0);
   const before = await take(store);
   chmodSync(join(cwd, "db"), 0o755);
-  assert.equal(wasLeftOut(before, "db/table"), true);
-  assert.equal(wasLeftOut(before, "locked"), true);
+  assert.equal(findLeftOut(before.leftOut, "db/table"), "db/");
+  assert.equal(findLeftOut(before.leftOut, "locked"), "locked");
+});
+
+test("leaves new files it can't delete", { skip: process.getuid?.() === 0 }, async () => {
+  const { cwd, write, read, store } = await setUp();
+  write("a", "old");
+  const before = await take(store);
+  write("a", "new");
+  mkdirSync(join(cwd, "out"));
+  write("out/b", "x");
+  chmodSync(join(cwd, "out"), 0o555);
+  const changes = await compare(store, await take(store, [before]), before);
+  assert.deepEqual(await apply(store, before, changes), ["out/b"]);
+  chmodSync(join(cwd, "out"), 0o755);
+  assert.equal(read("a"), "old");
 });
 
 test("a new file beside ignored ones isn't taken for an older one", async () => {
@@ -257,8 +343,8 @@ test("a new file beside ignored ones isn't taken for an older one", async () => 
   mkdirSync(join(cwd, "logs"));
   write("logs/a.log", "x");
   const before = await take(store);
-  assert.equal(wasLeftOut(before, "logs/new"), false);
-  assert.equal(wasLeftOut(before, "logs/a.log"), true);
+  assert.equal(findLeftOut(before.leftOut, "logs/new"), undefined);
+  assert.equal(findLeftOut(before.leftOut, "logs/a.log"), "logs/a.log");
 });
 
 test("copies files that are written at the same time", async () => {
@@ -351,12 +437,28 @@ test("refuses the home folder and what's above it", async () => {
   await assert.rejects(openStore("/", join(root, "state")), /home folders/);
 });
 
+const later = (days: number) => Date.now() + days * 24 * 60 * 60 * 1000;
+
+test("deletes snapshots after a day if they take up too much", async () => {
+  const { write, store, stateDir } = await setUp();
+  write("a", "x");
+  await save(store, "id", "before", await take(store));
+  await prune(stateDir, later(2));
+  assert.ok(await load(store, "id", "before"));
+  const filler = join(store.gitDir, "objects/pack/filler");
+  writeFileSync(filler, "");
+  truncateSync(filler, 2 * 1024 ** 3 + 1024);
+  await prune(stateDir);
+  assert.ok(await load(store, "id", "before"));
+  await prune(stateDir, later(2));
+  assert.equal(await load(store, "id", "before"), undefined);
+});
+
 test("deletes snapshots and copies after 30 days", async () => {
   const { cwd, write, store, stateDir } = await setUp();
   write("a", "x");
   await save(store, "id", "before", await take(store));
   await backUp(stateDir, "id", join(cwd, "a"));
-  const later = (days: number) => Date.now() + days * 24 * 60 * 60 * 1000;
   await prune(stateDir, later(29));
   await pruneBackups(stateDir, later(29));
   assert.ok(await load(store, "id", "before"));

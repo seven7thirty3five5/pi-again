@@ -26,7 +26,7 @@ export interface GitState {
   /** Other working folders of the same repository, and the branches checked out there. */
   worktrees: number;
   elsewhere: string[];
-  /** Tells whether two staging areas hold the same. */
+  /** Tells whether two staging areas hold the same, with the same flags. */
   staged?: string;
 }
 
@@ -79,7 +79,7 @@ export async function readGitState(top: string, gitDir: string): Promise<GitStat
     maybe(place, ["symbolic-ref", "--quiet", "HEAD"]),
     git(place, ["for-each-ref", format, ...all]),
     maybe(place, ["stash", "list", "--format=%H"]),
-    gitBytes(place, ["ls-files", "--stage", "-z"]),
+    gitBytes(place, ["ls-files", "--stage", "-v", "-z"]),
     maybe(place, ["worktree", "list", "--porcelain"]),
   ]);
   const state: GitState = {
@@ -158,9 +158,9 @@ export function isMovedAway(before?: GitState, last?: GitState, now?: GitState):
 
 /**
  * Works out how far a repository can be moved back without disturbing its other
- * working folders, where someone else may be at work.
+ * working folders, where someone else may be at work, or losing the stashes to `keep`.
  */
-export function planGit(before: GitState, now: GitState): GitState {
+export function planGit(before: GitState, now: GitState, keep: string[] = []): GitState {
   const elsewhere = new Set([...before.elsewhere, ...now.elsewhere]);
   if (before.branch && elsewhere.has(before.branch)) return now;
   const isShared = before.worktrees + now.worktrees > 0;
@@ -180,7 +180,7 @@ export function planGit(before: GitState, now: GitState): GitState {
     if (target) refs[ref] = target;
     else delete refs[ref];
   }
-  const stashes = isShared ? now.stashes : before.stashes;
+  const stashes = isShared ? now.stashes : [...keep, ...before.stashes];
   return { ...now, head: before.head, branch: before.branch, refs, stashes, ...onlyFiles(before) };
 }
 
@@ -312,8 +312,8 @@ export const changedRefs = (a: GitState, b: GitState) =>
     (ref) => a.refs[ref] !== b.refs[ref],
   );
 
-export const missingStashes = (from: GitState, now: GitState) =>
-  from.stashes.filter((stash) => !now.stashes.includes(stash));
+export const missingStashes = (from?: GitState, now?: GitState) =>
+  now ? (from?.stashes.filter((stash) => !now.stashes.includes(stash)) ?? []) : [];
 
 export interface Push {
   remote: string;
@@ -385,7 +385,7 @@ export async function describeErased(top: string, from: GitState, to: GitState):
   }
   for (const ref of refs.filter((name) => !name.startsWith("refs/bisect/"))) {
     const name = ref.replace(/^refs\/(heads|tags)\//, "");
-    const kind = ref.startsWith("refs/tags/") ? "tag" : "branch";
+    const kind = ref.startsWith("refs/tags/") ? "local tag" : "branch";
     if (!to.refs[ref]) erased.push(`The ${kind} ${name}`);
     else if (!from.refs[ref]) erased.push(`The deletion of the ${kind} ${name}`);
     else if (!gone) erased.push(`The move of the ${kind} ${name}`);

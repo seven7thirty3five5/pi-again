@@ -115,6 +115,10 @@ describe("local Git", { concurrency: 4 }, () => {
       "for i in 1 2 3; do echo $i > app.txt; git stash push -qm s$i; done",
       "git stash pop -q 'stash@{1}'",
     ],
+    "a widened sparse checkout": [
+      "mkdir a b; echo a > a/a; echo b > b/b; git add .; git commit -qm dirs; git sparse-checkout set a",
+      "git sparse-checkout set a b",
+    ],
     "a bisect of the user": [
       "for i in 1 2 3 4; do git commit -q --allow-empty -m c$i; done; git bisect start -q; git bisect bad; git bisect good HEAD~4",
       "git bisect reset",
@@ -141,6 +145,48 @@ describe("local Git", { concurrency: 4 }, () => {
       assert.deepEqual(pi.errors, []);
     });
   }
+
+  test("a stash with the only copy of a file is kept until the file is back", async (t) => {
+    const cases: [turn: string, isBack: boolean, parent?: string][] = [
+      ["git stash push -q --all", true, "^3"],
+      ["git add -f .env; git stash push -q", true, ""],
+      ["git stash push -q --all", false],
+    ];
+    for (const [turn, isBack, parent = ""] of cases) {
+      const pi = await setUp(t);
+      await pi.start();
+      const { brief, note } = await redo(pi, turn, (text) =>
+        matches(/get it with `([^`]+)<path>`/g)(text).map((command) =>
+          isBack ? `${command.replace("^3", parent)}.env` : "true",
+        ),
+      );
+      assert.doesNotMatch(brief, /gone, and won't be put back/);
+      assert.equal(pi.read(".env"), isBack ? "KEY=old" : undefined);
+      assert.equal(pi.sh("git stash list").includes("WIP"), !isBack);
+      assert.equal(/Still different[\s\S]*git restore/.test(note), !isBack, note);
+      assert.deepEqual(pi.errors, []);
+    }
+  });
+
+  test("a stash that was kept doesn't keep /restart from undoing the rest", async (t) => {
+    const pi = await setUp(t);
+    await pi.start();
+    const turns = [BAD, "git stash push -q --all", "echo bad2 > app.txt; git commit -qam bad2"];
+    pi.script = (r) =>
+      r.last.includes("The user ran /")
+        ? NOTE
+        : r.last.startsWith("tool")
+          ? "done"
+          : bash(turns.shift() ?? "true");
+    await pi.prompt("one");
+    await pi.prompt("two");
+    await pi.prompt("/redo");
+    assert.equal(pi.sh("git log --format=%s"), "bad2\nbad\nfirst");
+    await pi.prompt("/restart");
+    assert.equal(pi.sh("git log --format=%s; git status --porcelain"), "first");
+    assert.match(pi.sh("git stash list"), /^stash@\{0\}: WIP on main: \w+ bad$/);
+    assert.deepEqual(pi.errors, []);
+  });
 
   test("a submodule", async (t) => {
     const pi = await setUp(t);
