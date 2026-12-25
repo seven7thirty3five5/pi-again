@@ -112,3 +112,7 @@ npm test
 ```
 
 The tests drive the real Pi with a scripted model. To try a change, run `pi -e ./src/index.ts`.
+
+To release, raise the version in `package.json` and `package-lock.json` with
+`npm version --no-git-tag-version <version>`, describe it in `CHANGELOG.md`, and push that. Then
+publish a GitHub release with the tag `v<version>`, which runs the tests and publishes to npm.
