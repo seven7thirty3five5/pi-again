@@ -54,7 +54,7 @@ async function setUp(git = true) {
 }
 
 async function putBack(store: Store, before: Snapshot) {
-  const now = await take(store, before);
+  const now = await take(store, [before]);
   return apply(store, before, await compare(store, now, before));
 }
 
@@ -179,7 +179,7 @@ test("still covers a file that became ignored or grew", async () => {
   write(".gitignore", "notes\n");
   write("notes", "new");
   write("db", "x".repeat(10 * 1024 * 1024 + 1));
-  const now = await take(store, before);
+  const now = await take(store, [before]);
   await putBack(store, before);
   assert.equal(read("notes"), "old");
   assert.equal(read("db"), "old");
@@ -212,7 +212,7 @@ test("puts back a folder that was replaced by a link", async () => {
   sh("git add . && git commit -qm first");
   const before = await take(store);
   sh("mv src lib && ln -s lib src");
-  await take(store, before);
+  await take(store, [before]);
   await putBack(store, before);
   assert.equal(read("src/a"), "code");
   assert.deepEqual(readdirSync(cwd).toSorted(), [".git", "src"]);

@@ -72,15 +72,18 @@ describe("in Pi", { concurrency: 3 }, () => {
         ? NOTE
         : isRetry(r) || r.last.startsWith("tool")
           ? "done"
-          : bash("echo agent > app.txt; echo agent > other.txt");
+          : r.last === "user: go"
+            ? bash("echo agent > app.txt; echo agent > other.txt")
+            : bash("echo agent >> app.txt");
     // Its handler has to run before the one that takes the snapshot.
     await pi.start();
     await pi.stop();
     await pi.startWithout("-e", user, "-e", resolve("src/index.ts"));
     await pi.prompt("go");
-    await pi.prompt("/redo");
+    await pi.prompt("go on");
+    await pi.prompt("/restart");
     assert.match(pi.dialogs[0]?.title ?? "", /app\.txt\n\n/);
-    assert.equal(pi.read("app.txt"), "user");
+    assert.equal(pi.read("app.txt"), "useragent");
     assert.equal(pi.read("other.txt"), undefined);
   });
 

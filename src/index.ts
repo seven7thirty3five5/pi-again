@@ -168,9 +168,9 @@ export default function (pi: ExtensionAPI) {
   let review: Review | undefined;
   let busy = false;
 
-  async function snapshot(ctx: ExtensionContext): Promise<Snapshot | undefined> {
+  async function snapshot(ctx: ExtensionContext, ended?: number): Promise<Snapshot | undefined> {
     try {
-      if (store) latest = await take(store, ...(latest ? [latest] : []));
+      if (store) latest = await take(store, latest ? [latest] : [], ended);
       if (store) return latest;
     } catch (error) {
       noSnapshot = errorText(error);
@@ -266,8 +266,11 @@ export default function (pi: ExtensionAPI) {
     if (review || !turn || turn.done) return;
     const current = turn;
     current.done = true;
+    const ended = Date.now();
     pi.appendEntry(END);
-    settled = current.before.then(async () => record(current.id, "after", await snapshot(ctx)));
+    settled = current.before.then(async () =>
+      record(current.id, "after", await snapshot(ctx, ended)),
+    );
     await settled;
   });
 
@@ -531,7 +534,7 @@ export default function (pi: ExtensionAPI) {
       if (!before) return undefined;
       const last = turns.at(-1)?.marker;
       const latest = last && (await load(store, last.id, "after"));
-      const now = await take(store, before, ...(latest ? [latest] : []));
+      const now = await take(store, latest ? [before, latest] : [before]);
       const others = new Set<string>();
       let indexTouched = false;
       let gitTouched = false;
@@ -546,17 +549,9 @@ export default function (pi: ExtensionAPI) {
           continue;
         }
         for (const { path } of await compare(store, after, later)) others.add(path);
+        for (const path of after.late) others.add(path);
         indexTouched ||= after.git?.staged !== later.git?.staged;
         gitTouched ||= historyKey(after.git) !== historyKey(later.git);
-      }
-      // The snapshot after a turn takes a moment, and the user can already edit files then.
-      for (const { path } of await compare(store, before, now)) {
-        const changed = (await lstat(join(store.top, path)).catch(() => undefined))?.mtimeMs ?? 0;
-        const isLate = turns.some(
-          ({ ended = Infinity }, i) =>
-            changed > ended && changed < (turns[i + 1]?.started ?? Infinity),
-        );
-        if (isLate) others.add(path);
       }
       return { store, before, now, others, indexTouched, gitTouched };
     } catch (error) {
@@ -720,7 +715,7 @@ export default function (pi: ExtensionAPI) {
       /** Looks again, since the user can edit files during the review or while a question is open. */
       const refresh = async () => {
         const last = failed;
-        failed = await take(store, before, last);
+        failed = await take(store, [before, last]);
         const changes = await compare(store, last, failed);
         for (const { path } of changes) others.add(path);
         const isStagedAnew = last.git?.staged !== failed.git?.staged;

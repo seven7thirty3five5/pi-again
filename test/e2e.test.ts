@@ -98,7 +98,7 @@ describe("in Pi", { concurrency: 3 }, () => {
       if (r.last.includes("The user ran /")) return NOTE.replace("LESSON", `LESSON-${++n}`);
       if (r.last.startsWith("tool")) return "done";
       const name = r.last.replace("user: ", "");
-      return bash(`echo x >> ${name}-${n}.txt`);
+      return bash(`echo x >> ${name}-${n}.txt; [ ${n} -gt 0 ] || echo x >> app.txt`);
     };
     await pi.start();
     await pi.prompt("first");
@@ -119,9 +119,12 @@ describe("in Pi", { concurrency: 3 }, () => {
     assert.equal(pi.read("first-0.txt"), undefined);
     assert.equal(pi.read("second-2.txt"), undefined);
     assert.equal(pi.read("first-3.txt"), "x");
+    assert.equal(pi.read("app.txt"), "original");
     const [note, prompt] = pi.requests.at(-2)?.messages ?? [];
     assert.match(note ?? "", /LESSON-3[\s\S]*## Later messages[\s\S]*second/);
     assert.equal(prompt, "user: first");
+    // What /redo put back isn't taken for the user's edits.
+    assert.deepEqual(pi.dialogs, []);
     assert.deepEqual(pi.errors, []);
   });
 

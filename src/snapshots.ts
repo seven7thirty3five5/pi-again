@@ -48,6 +48,8 @@ export interface Snapshot {
   commit: string;
   /** What existed but isn't in the snapshot. Folders end in a slash. */
   leftOut: string[];
+  /** Files that changed between the end of the turn and this snapshot of it. */
+  late: string[];
   /** Permissions that Git doesn't keep, where they aren't the usual ones. */
   modes: Record<string, number>;
   /** Undefined if the project isn't a Git repository. */
@@ -108,7 +110,7 @@ export async function projectGitDir(top: string): Promise<string | undefined> {
 }
 
 /** Lists the files to store, and what exists besides them. */
-async function listFiles(store: Store, project: boolean, bases: Snapshot[]) {
+async function listFiles(store: Store, project: boolean, bases: Snapshot[], ended: number) {
   // The project's repository knows what to ignore. Without one, an empty index stands in.
   const place: Place = project
     ? { top: store.top }
@@ -139,6 +141,7 @@ async function listFiles(store: Store, project: boolean, bases: Snapshot[]) {
   if (paths.length > MAX_FILES) throw new Error(`there are more than ${MAX_FILES} files`);
   const disk = readDisk(store.top);
   const files: string[] = [];
+  const late: string[] = [];
   const modes: Record<string, number> = {};
   let bytes = 0;
   for (let i = 0; i < paths.length; i += 256) {
@@ -165,6 +168,7 @@ async function listFiles(store: Store, project: boolean, bases: Snapshot[]) {
         else if (info.size > MAX_FILE_BYTES && !kept.has(path)) leftOut.add(path);
         else {
           files.push(path);
+          if (info.mtimeMs > ended) late.push(path);
           bytes += info.size;
           const mode = info.mode & 0o777;
           if (info.isFile() && mode !== usualMode(mode)) modes[path] = mode;
@@ -174,7 +178,7 @@ async function listFiles(store: Store, project: boolean, bases: Snapshot[]) {
   }
   if (bytes > MAX_BYTES) throw new Error("the files are bigger than 2 GB together");
   const without = [...leftOut].filter((path) => !kept.has(path));
-  return { files, modes, leftOut: [...new Set([...without, ...unreadable])] };
+  return { files, late, modes, leftOut: [...new Set([...without, ...unreadable])] };
 }
 
 const usualMode = (mode: number) => (mode & 0o100 ? 0o755 : 0o644);
@@ -213,11 +217,17 @@ const lstatIfAny = (path: string): Promise<Stats | undefined> => lstat(path).cat
 
 /**
  * Records the project as it is now. Files in the `bases` are included even if
- * they'd be left out by now, so that comparing with those is meaningful.
+ * they'd be left out by now, so that comparing with those is meaningful. The
+ * snapshot after a turn takes a moment, and the user can already edit files
+ * then, so it notes which ones changed after the turn `ended`.
  */
-export async function take(store: Store, ...bases: Snapshot[]): Promise<Snapshot> {
+export async function take(
+  store: Store,
+  bases: Snapshot[] = [],
+  ended = Number.POSITIVE_INFINITY,
+): Promise<Snapshot> {
   const gitDir = await projectGitDir(store.top);
-  const { files, leftOut, modes } = await listFiles(store, gitDir !== undefined, bases);
+  const { files, late, leftOut, modes } = await listFiles(store, !!gitDir, bases, ended);
   const tree = await withIndex(store, async (place) => {
     const wanted = new Set(files);
     const stale = splitNul(await git(place, ["ls-files", "-z"])).filter((p) => !wanted.has(p));
@@ -242,11 +252,18 @@ export async function take(store: Store, ...bases: Snapshot[]): Promise<Snapshot
     `100644 blob ${await blob(JSON.stringify(modes))}\tmodes`,
     `100644 blob ${await blob(leftOut.join("\0"))}\tleft-out`,
     ...(index ? [`100644 blob ${await blob(index)}\tindex`] : []),
+    ...(late.length > 0 ? [`100644 blob ${await blob(late.join("\0"))}\tlate`] : []),
   ];
   const about = (await git(store, ["mktree"], `${entries.join("\n")}\n`)).trim();
   const commit = async (...args: string[]) =>
     (await git(store, ["commit-tree", "--no-gpg-sign", "-m", "pi-again", ...args])).trim();
-  return { commit: await commit("-p", await commit(about), tree), leftOut, modes, git: state };
+  return {
+    commit: await commit("-p", await commit(about), tree),
+    late,
+    leftOut,
+    modes,
+    git: state,
+  };
 }
 
 const refName = (id: string, slot: string) => `refs/pi-again/${id}/${slot}`;
@@ -262,7 +279,8 @@ export async function load(store: Store, id: string, slot: string): Promise<Snap
   const state = JSON.parse(await git(store, ["cat-file", "blob", `${commit}^:git`]));
   const leftOut = splitNul(await git(store, ["cat-file", "blob", `${commit}^:left-out`]));
   const modes = JSON.parse(await git(store, ["cat-file", "blob", `${commit}^:modes`]));
-  return { commit, leftOut, modes, git: state ?? undefined };
+  const late = splitNul((await maybe(store, ["cat-file", "blob", `${commit}^:late`])) ?? "");
+  return { commit, late, leftOut, modes, git: state ?? undefined };
 }
 
 export async function compare(store: Store, from: Snapshot, to: Snapshot): Promise<Change[]> {
