@@ -11,6 +11,7 @@ import {
   copyFile,
   lstat,
   mkdir,
+  mkdtemp,
   readdir,
   readFile,
   realpath,
@@ -418,47 +419,89 @@ export async function findMoved(store: Store, before: Snapshot, changes: Change[
 /**
  * Applies the changes that lead to `target`, and returns the paths it had to skip, because something
  * that isn't in any snapshot is in their place, or because they're protected, like a container's.
+ * As in pi-rewind, Git does the work, and first makes sure that the files are still as `expected`.
+ * Without that, it goes over what an earlier try may have left incomplete. `skipped` tells what it
+ * had to skip even if it fails.
  */
-export async function apply(store: Store, target: Snapshot, changes: Change[]): Promise<string[]> {
-  // Deletes come first, since a file may be where a folder has to go, or the reverse, and since
-  // the disk may be full. Both versions of each file are in the store.
-  const skipped: string[] = [];
-  for (const { path, was, is } of changes) {
-    if (was === is || (await isBlocked(store.top, path))) continue;
-    // A new file can stay. If an old one can't make way for what it was, writing that fails below.
-    await rm(join(store.top, path), { force: true }).catch(() => is || skipped.push(path));
-    if (!is) await removeEmptyFolders(store.top, dirname(path));
-  }
-  const writes: string[] = [];
-  for (const { path } of changes.filter(({ is }) => is)) {
-    (await isBlocked(store.top, path)) ? skipped.push(path) : writes.push(path);
-  }
-  if (writes.length > 0) {
-    await withIndex(store, async (scratch) => {
-      const place = { ...scratch, private: true };
-      const entries = await listEntries(store, target, writes);
+export async function apply(
+  store: Store,
+  target: Snapshot,
+  changes: Change[],
+  expected?: Snapshot,
+  skipped = new Set<string>(),
+): Promise<string[]> {
+  const edited = expected ? await findEdited(store, expected) : undefined;
+  for (const { path } of changes) if (edited?.has(path)) skipped.add(path);
+  const left = changes.filter(({ path }) => !skipped.has(path));
+  await withIndex(store, async (scratch) => {
+    const place = { ...scratch, private: true };
+    const fill = async (lines: string[]) => {
       await git(place, ["read-tree", "--empty"]);
-      const lines = entries.map(({ line }) => line);
       await git(place, ["update-index", "-z", "--index-info"], lines.join("\0"));
-      for (const folder of new Set(writes.map(dirname))) {
-        await mkdir(join(store.top, folder), { recursive: true });
+    };
+    // Deletes come first, since a file may be where a folder has to go, or the reverse, and since
+    // the disk may be full. Both versions of each file are in the store.
+    const gone = left.filter(({ was, is }) => was && !is);
+    if (gone.length > 0) {
+      await fill(gone.map(({ path, was }) => `100644 ${was}\t${path}`));
+      const nothing = (await git(place, ["mktree"])).trim();
+      await inKeptFolder(store, () => git(place, ["read-tree", "--reset", "-u", nothing]));
+      const infos = await look(
+        store,
+        gone.map(({ path }) => path),
+      );
+      for (const [i, { path }] of gone.entries()) {
+        if (infos[i] && !infos[i].isDirectory()) skipped.add(path);
       }
-      // Git then leaves alone what has the right content already.
-      await maybe(place, ["update-index", "-q", "--refresh"]);
-      await git(place, ["checkout-index", "-f", "-z", "--stdin"], writes.join("\0"));
-      for (const { mode, path } of entries) {
-        if (mode === "120000") continue; // A symlink.
-        const wanted = target.modes[path] ?? (mode === "100755" ? 0o755 : 0o644);
-        const full = join(store.top, path);
-        if (((await lstat(full)).mode & 0o777) === wanted) continue;
-        await chmod(full, wanted).catch(() => skipped.push(path)); // Only its owner can do this.
-      }
-      await maybe(place, ["update-index", "-q", "--refresh"]);
-      const missed = splitNul(await git(place, ["diff-files", "-z", "--name-only"]));
-      if (missed.length > 0) throw new Error(`couldn't write ${missed.join(", ")}`);
-    });
+    }
+    const writes: string[] = [];
+    for (const { path, was } of left.filter(({ is }) => is)) {
+      const isNew = expected && !was && (await lstatIfAny(join(store.top, path)));
+      isNew || (await isBlocked(store.top, path)) ? skipped.add(path) : writes.push(path);
+    }
+    if (writes.length === 0) return;
+    const entries = await listEntries(store, target, writes);
+    await fill(entries.map(({ line }) => line));
+    for (const folder of new Set(writes.map(dirname))) {
+      await mkdir(join(store.top, folder), { recursive: true });
+    }
+    // Git then leaves alone what has the right content already.
+    await maybe(place, ["update-index", "-q", "--refresh"]);
+    const wanted = (await git(place, ["write-tree"])).trim();
+    await git(place, ["read-tree", "--reset", "-u", wanted]);
+    for (const { mode, path } of entries) {
+      if (mode === "120000") continue; // A symlink.
+      const wanted = target.modes[path] ?? (mode === "100755" ? 0o755 : 0o644);
+      const full = join(store.top, path);
+      if (((await lstat(full)).mode & 0o777) === wanted) continue;
+      await chmod(full, wanted).catch(() => skipped.add(path)); // Only its owner can do this.
+    }
+    await maybe(place, ["update-index", "-q", "--refresh"]);
+    const missed = splitNul(await git(place, ["diff-files", "-z", "--name-only"]));
+    if (missed.length > 0) throw new Error(`couldn't write ${missed.join(", ")}`);
+  });
+  return [...skipped];
+}
+
+/** Finds the files that aren't as they are in a snapshot. */
+const findEdited = (store: Store, snapshot: Snapshot) =>
+  withIndex(store, async (place) => {
+    // Keeps what the last snapshot noted about the files, so that only new ones are read.
+    await git(place, ["read-tree", "-i", "-m", snapshot.commit]);
+    await maybe(place, ["update-index", "-q", "--refresh"]);
+    return new Set(splitNul(await git(place, ["diff-files", "-z", "--name-only"])));
+  });
+
+/** Git deletes folders that become empty, so this keeps the one Pi is in. */
+async function inKeptFolder(store: Store, use: () => Promise<unknown>) {
+  const cwd = process.cwd();
+  const isInside = cwd.startsWith(store.top + sep);
+  const kept = isInside && (await mkdtemp(join(cwd, ".pi-again-")).catch(() => undefined));
+  try {
+    await use();
+  } finally {
+    if (kept) await rmdir(kept).catch(() => {});
   }
-  return skipped;
 }
 
 /** Whether a folder is where the file goes, or something else is where its folder goes. */
@@ -469,18 +512,6 @@ async function isBlocked(top: string, path: string): Promise<boolean> {
     if (info && !info.isDirectory()) return true;
   }
   return false;
-}
-
-async function removeEmptyFolders(top: string, folder: string): Promise<void> {
-  for (let path = folder; path !== "."; path = dirname(path)) {
-    const full = join(top, path);
-    if (full === process.cwd()) return;
-    try {
-      await rmdir(full);
-    } catch {
-      return;
-    }
-  }
 }
 
 /** Puts the project's staging area back, and returns whether that was possible. */

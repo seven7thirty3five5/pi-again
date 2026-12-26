@@ -56,7 +56,7 @@ async function setUp(git = true) {
 
 async function putBack(store: Store, before: Snapshot) {
   const now = await take(store, [before]);
-  return apply(store, before, await compare(store, now, before));
+  return apply(store, before, await compare(store, now, before), now);
 }
 
 for (const git of [true, false]) {
@@ -381,6 +381,44 @@ test("doesn't destroy what no snapshot holds to make room", async () => {
   write("a/secret", "x");
   assert.deepEqual(await putBack(store, before), ["a"]);
   assert.equal(read("a/secret"), "x");
+});
+
+test("keeps the folder that Pi is in", async () => {
+  const { store, cwd, sh } = await setUp();
+  sh("mkdir -p in/side other");
+  const before = await take(store);
+  sh("echo x > in/side/new; echo x > other/new");
+  const old = process.cwd();
+  process.chdir(join(cwd, "in/side"));
+  try {
+    await putBack(store, before);
+  } finally {
+    process.chdir(old);
+  }
+  assert.deepEqual(readdirSync(join(cwd, "in/side")), []);
+  assert.ok(!existsSync(join(cwd, "other")));
+});
+
+test("leaves what changed since it last looked", async () => {
+  const { store, write, read, sh } = await setUp();
+  for (const name of ["edited", "deleted", "same"]) write(name, "old");
+  const before = await take(store);
+  for (const name of ["edited", "same", "new", "replaced"]) write(name, "agent");
+  sh("rm deleted");
+  const now = await take(store, [before]);
+  const changes = await compare(store, now, before);
+  for (const name of ["edited", "deleted", "replaced"]) write(name, "user");
+  const skipped = await apply(store, before, changes, now);
+  assert.deepEqual(skipped.toSorted(), ["deleted", "edited", "replaced"]);
+  for (const name of ["edited", "deleted", "replaced"]) assert.equal(read(name), "user");
+  assert.equal(read("same"), "old");
+  assert.throws(() => read("new"));
+  // The last snapshot may also be another one, such as another session's.
+  await take(store);
+  assert.equal((await apply(store, before, changes, now)).length, 5);
+  // Without that look, it goes over files that an earlier try left incomplete.
+  await apply(store, before, changes);
+  assert.equal(read("edited"), "old");
 });
 
 test("puts the staging area back, with its conflicts and flags", async () => {

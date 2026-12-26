@@ -132,8 +132,9 @@ describe("in Pi", { concurrency: 3 }, () => {
     ];
     for (const [when, message] of cases) {
       const pi = await setUp(t);
-      const fail = `${when} { touch ../failed; echo NO SPACE >&2; exit 1; }`;
-      pi.beforeGit(`case "$*" in *checkout-index*) ${fail};; esac`);
+      // Files are written once the new ones are deleted.
+      const fail = `[ -e new.txt ] || ${when} { touch ../failed; echo NO SPACE >&2; exit 1; }`;
+      pi.beforeGit(`case "$*" in *read-tree*--reset*) ${fail};; esac`);
       pi.script = (r) =>
         r.last.includes("The user ran /")
           ? NOTE
@@ -149,6 +150,40 @@ describe("in Pi", { concurrency: 3 }, () => {
       if (!when) continue;
       assert.equal(pi.read("app.txt"), "x");
       assert.equal(pi.sh("stat -c %a new.txt || stat -f %Lp new.txt"), "600");
+    }
+  });
+
+  test("an edit at the last moment is kept, even if the rest is reversed", async (t) => {
+    // Edits it just before the files are compared for the last time, and then has a command fail.
+    const edit = `case "$*" in *"read-tree -i"*) echo user > app.txt; touch ../edited;; esac`;
+    const fail = `case "$*" in *write-tree*) [ -e ../edited ] && [ ! -e ../failed ] && touch ../failed && exit 1;; esac`;
+    // Or edits it while another extension holds up the fork, which it then stops.
+    const hold = "writeFileSync('app.txt', 'user')";
+    for (const isFork of [false, true]) {
+      const pi = await setUp(t);
+      const other = join(pi.root, "other.ts");
+      writeFileSync(
+        other,
+        `import { writeFileSync } from "node:fs";
+        export default (pi) => pi.on("session_before_fork", () => { ${hold}; return { cancel: true }; });`,
+      );
+      if (!isFork) pi.beforeGit(`${edit}\n${fail}`);
+      pi.script = (r) =>
+        r.last.includes("The user ran /")
+          ? NOTE
+          : r.last.startsWith("tool")
+            ? "done"
+            : bash("echo agent > app.txt; echo agent > other.txt; echo agent > .gitignore");
+      await pi.start("-e", other);
+      await pi.prompt("go");
+      await pi.prompt("/redo");
+      assert.match(
+        pi.notices.at(-1) ?? "",
+        isFork ? /stopped the fork. What/ : /write-tree failed/,
+      );
+      assert.equal(pi.read("app.txt"), "user");
+      assert.equal(pi.read("other.txt"), "agent");
+      assert.equal(pi.read(".gitignore"), "agent");
     }
   });
 
@@ -622,6 +657,35 @@ describe("in Pi", { concurrency: 3 }, () => {
       assert.equal(/pushed to main on origin is still/.test(note), !isAllowed);
       assert.deepEqual(pi.errors, []);
     }
+  });
+
+  test("what changes while the agent only reads isn't the agent's", async (t) => {
+    const pi = await setUp(t);
+    pi.script = (r) =>
+      r.last.includes("The user ran /")
+        ? NOTE
+        : isRetry(r) || r.last.startsWith("tool")
+          ? "done"
+          : bash("cat app.txt");
+    const user = join(pi.root, "user.ts");
+    writeFileSync(
+      user,
+      `import { execSync } from "node:child_process";
+      export default (pi) => pi.on("tool_execution_end", () => {
+        execSync("echo user > app.txt; git commit -qam user; echo user > new.txt");
+      });`,
+    );
+    await pi.start("-e", user);
+    await pi.prompt("go");
+    const head = pi.sh("git rev-parse HEAD");
+    await pi.stop();
+    await pi.start("-c");
+    await pi.prompt("/redo");
+    assert.equal(pi.sh("git rev-parse HEAD"), head);
+    assert.equal(pi.read("app.txt"), "user");
+    assert.equal(pi.read("new.txt"), "user");
+    assert.match(pi.dialogs[0]?.title ?? "", /new\.txt/);
+    assert.deepEqual(pi.errors, []);
   });
 
   test("Git is left alone if the user changed it too", async (t) => {

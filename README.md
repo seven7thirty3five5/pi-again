@@ -62,8 +62,8 @@ command it doesn't know.
 - **Your own edits.** Files that changed while the agent wasn't working, or during the review, are
   listed, and you choose whether to keep them. So are older files that the agent moved into the
   project from elsewhere on the same disk, since they may be the only copy. An edit you make while
-  the failed turn runs can't be told apart from the agent's, nor can one by another session in the
-  same folder.
+  the failed turn runs can't be told apart from the agent's, unless the agent only read during it.
+  The same goes for one by another session in the same folder.
 - **Your own commits.** If branches or tags changed while the agent wasn't working, or a stash went
   away, none of them are put back automatically. The agent undoes its own, and asks you each time.
 - **Other worktrees.** If the repository has any, only the branch you're on is put back
@@ -120,3 +120,8 @@ The tests drive the real Pi with a scripted model. To try a change, run `pi -e .
 To release, raise the version in `package.json` and `package-lock.json` with
 `npm version --no-git-tag-version <version>`, describe it in `CHANGELOG.md`, and push that. Then
 publish a GitHub release with the tag `v<version>`, which runs the tests and publishes to npm.
+
+## Thanks
+
+Putting files back works the way [pi-rewind](https://github.com/arpagon/pi-rewind) does it. Use that
+if you'd rather go back to any point by hand, without a new attempt.

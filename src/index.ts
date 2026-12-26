@@ -132,6 +132,8 @@ interface Running {
   prompted: boolean;
   /** Whether the agent has finished it. Changes after that aren't the turn's. */
   done: boolean;
+  /** Whether it called a tool that may have changed something. */
+  acted: boolean;
   before: Promise<Snapshot | undefined>;
 }
 
@@ -217,7 +219,7 @@ export default function (pi: ExtensionAPI) {
     const cleanUp = () => Promise.all([prune(stateDir), pruneBackups(stateDir)]);
     if (!cleaned) before.then(cleanUp).catch(() => {});
     cleaned = true;
-    turn = { id, prompted, done: false, before };
+    turn = { id, prompted, done: false, acted: false, before };
     pi.appendEntry<Marker>(TURN, { id });
   }
 
@@ -259,9 +261,9 @@ export default function (pi: ExtensionAPI) {
     const isEnded = endings.length > 0 && endings.every(Boolean);
     if (previous && !isEnded && !hasFinished(ctx.sessionManager.getBranch())) return;
     await opened;
-    await previous?.before;
+    const before = await previous?.before;
     const taken = await snapshot(ctx);
-    if (previous) await record(previous.id, "after", taken);
+    if (previous) await record(previous.id, "after", previous.acted ? taken : before);
     startTurn(true, Promise.resolve(taken));
   });
 
@@ -285,8 +287,9 @@ export default function (pi: ExtensionAPI) {
     current.done = true;
     const ended = Date.now();
     pi.appendEntry(END);
-    settled = current.before.then(async () =>
-      record(current.id, "after", await snapshot(ctx, ended)),
+    // If the agent only read, what changed meanwhile isn't its doing.
+    settled = current.before.then(async (before) =>
+      record(current.id, "after", current.acted ? await snapshot(ctx, ended) : before),
     );
     await settled;
   });
@@ -299,6 +302,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     if (review) return approve(event.toolName, event.input, ctx, review);
     if (!turn) return;
+    turn.acted ||= !onlyReads(event.toolName, event.input);
     const before = await turn.before;
     if (event.toolName !== "write" && event.toolName !== "edit") return;
     const path = findFile(event.toolName, event.input, ctx.cwd);
@@ -310,14 +314,17 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
+  const findTool = (name: string) => pi.getAllTools().find((tool) => tool.name === name);
+  const onlyReads = (name: string, input: unknown) =>
+    isReadOnlyCall(name, input, findTool(name)?.annotations?.readOnlyHint === true);
+
   /** Lets through what only reads or can be reversed, and asks the user about the rest. */
   async function approve(name: string, input: unknown, ctx: ExtensionContext, current: Review) {
     const block = (reason: string) => ({ block: true, reason });
     if (current.stopped) return block("The user stopped the review.");
-    const tool = pi.getAllTools().find((each) => each.name === name);
-    if (isReadOnlyCall(name, input, tool?.annotations?.readOnlyHint === true)) return;
+    if (onlyReads(name, input)) return;
     // Another extension's version of a tool may work on another machine.
-    const isBuiltIn = tool?.sourceInfo.source === "builtin";
+    const isBuiltIn = findTool(name)?.sourceInfo.source === "builtin";
     const replaced = isBuiltIn ? replacedFiles(name, input, ctx.cwd) : undefined;
     if (replaced) {
       const { files } = current;
@@ -844,20 +851,23 @@ export default function (pi: ExtensionAPI) {
       const gitDir = await projectGitDir(store.top);
       let moved: GitState | undefined;
       let isIndexBack = false;
-      const rollBack = async () => {
+      const skipped = new Set<string>();
+      const rollBack = async (expected?: Snapshot) => {
         // Goes first, since it fails if the user has been at work in the meantime.
         if (moved && gitDir && failed.git) await moveGit(store.top, gitDir, moved, failed.git);
-        const inverse = changes.map(({ path, was, is }) => ({ path, was: is, is: was }));
-        await apply(store, failed, inverse);
+        const inverse = changes
+          .filter(({ path }) => !skipped.has(path))
+          .map(({ path, was, is }) => ({ path, was: is, is: was }));
+        await apply(store, failed, inverse, expected);
         if (isIndexBack) await restoreIndex(store, failed);
       };
       try {
-        const skipped = await apply(store, before, changes);
-        if (skipped.length > 0) {
-          const isOld = changes.some(({ path, is }) => is && skipped.includes(path));
-          changes = changes.filter((change) => !skipped.includes(change.path));
+        await apply(store, before, changes, failed, skipped);
+        if (skipped.size > 0) {
+          const isOld = changes.some(({ path, is }) => is && skipped.has(path));
+          changes = changes.filter(({ path }) => !skipped.has(path));
           remaining.push(
-            `These couldn't be put back, because they're protected or in use, or something that isn't in the snapshot is in their place: ${nameSome(skipped)}.${isOld ? ` ${howToSee(before)}` : ""}`,
+            `These couldn't be put back, because they're protected or just changed, or something that isn't in the snapshot is in their place: ${nameSome([...skipped])}.${isOld ? ` ${howToSee(before)}` : ""}`,
           );
         }
         if (changes.length > 0) {
@@ -910,7 +920,7 @@ export default function (pi: ExtensionAPI) {
           `${errorText(error)}. Reversing that failed too (${problem}), so some files may be incomplete. pi-again's README says how to get them from ${store.gitDir}`,
         );
       }
-      return { erased, remaining, rollBack };
+      return { erased, remaining, rollBack: () => rollBack(before) };
     } catch (error) {
       ctx.ui.notify(
         `Stopped, because your files couldn't be put back: ${errorText(error)}`,

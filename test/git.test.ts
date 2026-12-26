@@ -274,7 +274,7 @@ describe("the user is quicker", () => {
     const pi = await setUp(t);
     const done = join(pi.root, "done");
     // Does what the user would, right when the first file is written.
-    pi.beforeGit(`case "$*" in *checkout-index*) if [ ! -e ${done} ]; then
+    pi.beforeGit(`case "$*" in *read-tree*--reset*) if [ ! -e ${done} ]; then
   touch ${done}
   (unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; PATH="\${PATH#*:}"; cd ${pi.cwd}; echo u > .gitignore; ${USER}) < /dev/null > /dev/null 2>&1
 fi;; esac`);
